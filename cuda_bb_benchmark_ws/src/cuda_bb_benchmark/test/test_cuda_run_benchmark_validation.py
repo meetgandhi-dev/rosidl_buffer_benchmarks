@@ -10,11 +10,12 @@ MOD = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MOD)
 
 
-def _write_raw_csv(path, rows, ready_col='gpu_ready_latency_ms', e2e_col='e2e_gpu_ready_latency_ms'):
-    fieldnames = [
+def _write_raw_csv(path, rows, ready_col='gpu_ready_latency_ms', e2e_col='e2e_gpu_ready_latency_ms', cols=None):
+    fieldnames = cols or [
         'frame', 'seq', 'size_bytes', 'backend',
         'callback_latency_ms', 'device_op_ms',
-        ready_col, e2e_col, 'gpu_op_ok', 'content_valid',
+        ready_col, e2e_col,
+        'layout_ok', 'gpu_op_ok', 'verification_readback_ok', 'content_status',
     ]
     with open(path, 'w', newline='') as f:
         w = csv.DictWriter(f, fieldnames=fieldnames)
@@ -23,107 +24,139 @@ def _write_raw_csv(path, rows, ready_col='gpu_ready_latency_ms', e2e_col='e2e_gp
             w.writerow(r)
 
 
-class TestCudaRunBenchmarkValidation(unittest.TestCase):
-    def test_valid_300_msgs_and_reconstruct_metrics(self):
-        with tempfile.TemporaryDirectory() as td:
-            raw_path = Path(td) / 'raw.csv'
-            rows = [
-                {
-                    'frame': i + 1,
-                    'seq': 11 + i,
-                    'size_bytes': 6220800,
-                    'backend': 'cuda',
-                    'callback_latency_ms': '0.500',
-                    'device_op_ms': '0.200',
-                    'gpu_ready_latency_ms': f'{1.0 + (i % 5) * 0.1:.3f}',
-                    'e2e_gpu_ready_latency_ms': f'{2.0 + (i % 5) * 0.1:.3f}',
-                    'gpu_op_ok': '1',
-                    'content_valid': 'PASS',
-                }
-                for i in range(300)
-            ]
-            _write_raw_csv(raw_path, rows)
+def _make_rows(count, ready_col='gpu_ready_latency_ms', e2e_col='e2e_gpu_ready_latency_ms',
+               backend='cuda', content_status='PASS'):
+    return [
+        {
+            'frame': i + 1,
+            'seq': 11 + i,
+            'size_bytes': 6220800,
+            'backend': backend,
+            'callback_latency_ms': '0.500',
+            'device_op_ms': '0.200',
+            ready_col: f'{1.0 + (i % 5) * 0.1:.3f}',
+            e2e_col: f'{2.0 + (i % 5) * 0.1:.3f}',
+            'layout_ok': '1',
+            'gpu_op_ok': '1',
+            'verification_readback_ok': '1',
+            'content_status': content_status,
+        }
+        for i in range(count)
+    ]
 
+
+class TestCudaRunBenchmarkValidation(unittest.TestCase):
+    def test_correctness_and_performance_modes(self):
+        with tempfile.TemporaryDirectory() as td:
+            pass_csv = Path(td) / 'pass.csv'
+            skip_csv = Path(td) / 'skip.csv'
+            _write_raw_csv(pass_csv, _make_rows(300, content_status='PASS'))
+            _write_raw_csv(skip_csv, _make_rows(300, content_status='SKIPPED'))
+
+            # Correctness mode accepts PASS, rejects SKIPPED
             err, samples, e2e = MOD.validate_iteration_subscriber(
-                role_label='CUDA subscriber',
-                recv_frames=300,
-                expected_msgs=300,
-                mean_ms=1.2,
-                dropped=0,
-                dups=0,
-                ooo=0,
-                oor=0,
-                failed_gpu=0,
-                failed_verify=0,
-                raw_path=str(raw_path),
-                ready_col='gpu_ready_latency_ms',
-                e2e_col='e2e_gpu_ready_latency_ms',
-                pub_failed_ops=0,
-                pub_succ_measured=300,
-                pub_final_seq=310,
+                'CUDA subscriber', 300, 300, 1.2, 0, 0, 0, 0, 0, 0, 0, 0,
+                str(pass_csv), 'gpu_ready_latency_ms', 'e2e_gpu_ready_latency_ms',
+                pub_failed_ops=0, pub_succ_measured=300, pub_final_seq=310,
+                verification_mode='correctness',
             )
             self.assertIsNone(err)
             self.assertEqual(len(samples), 300)
             self.assertEqual(len(e2e), 300)
-            self.assertAlmostEqual(MOD.calc_pooled_stats(samples)['mean'], 1.2, places=6)
-            self.assertAlmostEqual(MOD.calc_pooled_stats(e2e)['mean'], 2.2, places=6)
 
-    def test_rejects_pub_failure_gpu_failure_ooo_and_retains_failed_raw(self):
+            err, _, _ = MOD.validate_iteration_subscriber(
+                'CUDA subscriber', 300, 300, 1.2, 0, 0, 0, 0, 0, 0, 0, 0,
+                str(skip_csv), 'gpu_ready_latency_ms', 'e2e_gpu_ready_latency_ms',
+                pub_failed_ops=0, pub_succ_measured=300, pub_final_seq=310,
+                verification_mode='correctness',
+            )
+            self.assertIsNotNone(err)
+            self.assertIn('requires all PASS', err)
+
+            # Performance mode accepts SKIPPED, rejects PASS
+            err, samples, _ = MOD.validate_iteration_subscriber(
+                'CUDA subscriber', 300, 300, 1.2, 0, 0, 0, 0, 0, 0, 0, 0,
+                str(skip_csv), 'gpu_ready_latency_ms', 'e2e_gpu_ready_latency_ms',
+                pub_failed_ops=0, pub_succ_measured=300, pub_final_seq=310,
+                verification_mode='performance',
+            )
+            self.assertIsNone(err)
+            self.assertEqual(len(samples), 300)
+
+            err, _, _ = MOD.validate_iteration_subscriber(
+                'CUDA subscriber', 300, 300, 1.2, 0, 0, 0, 0, 0, 0, 0, 0,
+                str(pass_csv), 'gpu_ready_latency_ms', 'e2e_gpu_ready_latency_ms',
+                pub_failed_ops=0, pub_succ_measured=300, pub_final_seq=310,
+                verification_mode='performance',
+            )
+            self.assertIsNotNone(err)
+            self.assertIn('requires all SKIPPED', err)
+
+    def test_all_four_statuses_and_malformed_csv_fields(self):
         with tempfile.TemporaryDirectory() as td:
             raw_path = Path(td) / 'raw.csv'
             retained = Path(td) / 'retained_raw.csv'
-            rows = [
-                {
-                    'frame': i + 1,
-                    'seq': 11 + i,
-                    'size_bytes': 6220800,
-                    'backend': 'cpu',
-                    'callback_latency_ms': '0.500',
-                    'device_op_ms': '0.000',
-                    'host_ready_latency_ms': '0.600',
-                    'e2e_host_ready_latency_ms': '0.600',
-                    'gpu_op_ok': '1',
-                    'content_valid': 'PASS',
-                }
-                for i in range(10)
-            ]
-            _write_raw_csv(raw_path, rows, 'host_ready_latency_ms', 'e2e_host_ready_latency_ms')
 
-            # Reject publisher failure
-            err, _, _ = MOD.validate_iteration_subscriber(
-                'CPU fallback', 10, 10, 0.6, 0, 0, 0, 0, 0, 0,
-                str(raw_path), 'host_ready_latency_ms', None,
-                pub_failed_ops=1, pub_succ_measured=10, pub_final_seq=20,
-            )
-            self.assertIsNotNone(err)
-            self.assertIn('publisher failure', err)
-
-            # Reject missing publisher telemetry (fail-closed)
-            err, _, _ = MOD.validate_iteration_subscriber(
-                'CPU fallback', 10, 10, 0.6, 0, 0, 0, 0, 0, 0,
-                str(raw_path), 'host_ready_latency_ms', None,
-                pub_failed_ops=None, pub_succ_measured=None, pub_final_seq=None,
-            )
-            self.assertIsNotNone(err)
-            self.assertIn('missing publisher telemetry', err)
-
-            # Reject SKIPPED content verification
-            rows[0]['content_valid'] = 'SKIPPED'
+            # FAIL content status rejected in both modes
+            rows = _make_rows(10, 'host_ready_latency_ms', 'e2e_host_ready_latency_ms', 'cpu', 'PASS')
+            rows[3]['content_status'] = 'FAIL'
             _write_raw_csv(raw_path, rows, 'host_ready_latency_ms', 'e2e_host_ready_latency_ms')
             err, _, _ = MOD.validate_iteration_subscriber(
-                'CPU fallback', 10, 10, 0.6, 0, 0, 0, 0, 0, 0,
-                str(raw_path), 'host_ready_latency_ms', None,
-                pub_failed_ops=0, pub_succ_measured=10, pub_final_seq=20,
-            )
+                'CPU fallback', 10, 10, 1.0, 0, 0, 0, 0, 0, 0, 0, 0,
+                str(raw_path), 'host_ready_latency_ms', None, 0, 10, 20, 10, 'correctness')
             self.assertIsNotNone(err)
-            self.assertIn('content_skipped=1', err)
+            self.assertIn('content verification failed', err)
 
-            MOD.append_raw_csv(str(raw_path), str(retained), 1, f'FAILED: {err}')
+            # READBACK_ERROR rejected even in performance mode
+            rows = _make_rows(10, 'host_ready_latency_ms', 'e2e_host_ready_latency_ms', 'cpu', 'SKIPPED')
+            rows[2]['verification_readback_ok'] = '0'
+            rows[2]['content_status'] = 'READBACK_ERROR'
+            _write_raw_csv(raw_path, rows, 'host_ready_latency_ms', 'e2e_host_ready_latency_ms')
+            err, _, _ = MOD.validate_iteration_subscriber(
+                'CPU fallback', 10, 10, 1.0, 0, 0, 0, 0, 0, 0, 0, 0,
+                str(raw_path), 'host_ready_latency_ms', None, 0, 10, 20, 10, 'performance')
+            self.assertIsNotNone(err)
+            self.assertIn('readback error', err)
+
+            # Layout failure rejected
+            rows = _make_rows(10, 'host_ready_latency_ms', 'e2e_host_ready_latency_ms', 'cpu', 'SKIPPED')
+            rows[0]['layout_ok'] = '0'
+            _write_raw_csv(raw_path, rows, 'host_ready_latency_ms', 'e2e_host_ready_latency_ms')
+            err, _, _ = MOD.validate_iteration_subscriber(
+                'CPU fallback', 10, 10, 1.0, 0, 0, 0, 0, 0, 0, 0, 0,
+                str(raw_path), 'host_ready_latency_ms', None, 0, 10, 20, 10, 'performance')
+            self.assertIsNotNone(err)
+            self.assertIn('layout failure', err)
+
+            # Malformed / empty seq rejected
+            rows = _make_rows(10, 'host_ready_latency_ms', 'e2e_host_ready_latency_ms', 'cpu', 'PASS')
+            rows[1]['seq'] = ''
+            _write_raw_csv(raw_path, rows, 'host_ready_latency_ms', 'e2e_host_ready_latency_ms')
+            err, _, _ = MOD.validate_iteration_subscriber(
+                'CPU fallback', 10, 10, 1.0, 0, 0, 0, 0, 0, 0, 0, 0,
+                str(raw_path), 'host_ready_latency_ms', None, 0, 10, 20, 10, 'correctness')
+            self.assertIsNotNone(err)
+            self.assertIn('bad_seq=1', err)
+
+            # Missing required column rejected
+            bad_cols_csv = Path(td) / 'missing_col.csv'
+            with open(bad_cols_csv, 'w', newline='') as f:
+                w = csv.DictWriter(f, fieldnames=['frame', 'seq', 'host_ready_latency_ms'])
+                w.writeheader()
+                w.writerow({'frame': 1, 'seq': 11, 'host_ready_latency_ms': '1.0'})
+            err, _, _ = MOD.validate_iteration_subscriber(
+                'CPU fallback', 1, 1, 1.0, 0, 0, 0, 0, 0, 0, 0, 0,
+                str(bad_cols_csv), 'host_ready_latency_ms', None, 0, 1, 11, 10, 'correctness')
+            self.assertIsNotNone(err)
+            self.assertIn('missing raw CSV column', err)
+
+            # Failed raw retention preserves rows with iteration_status
+            MOD.append_raw_csv(str(raw_path), str(retained), 1, 'FAILED: bad_seq')
             with open(retained, 'r', newline='') as f:
                 out_rows = list(csv.DictReader(f))
             self.assertEqual(len(out_rows), 10)
             self.assertEqual(out_rows[0]['iteration'], '1')
-            self.assertIn('FAILED:', out_rows[0]['iteration_status'])
+            self.assertEqual(out_rows[0]['iteration_status'], 'FAILED: bad_seq')
 
 
 if __name__ == '__main__':

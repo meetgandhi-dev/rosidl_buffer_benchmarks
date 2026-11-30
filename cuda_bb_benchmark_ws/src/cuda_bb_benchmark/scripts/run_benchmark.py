@@ -207,28 +207,34 @@ def run_launch_with_timeout(cmd, timeout_s, sigint_grace_s=5.0, sigterm_grace_s=
 def load_raw_latency_csv(path, value_col, ok_col='gpu_op_ok'):
     """Fail-closed loader for raw per-frame CSV.
 
-    Returns (total_rows, valid_samples, seqs, bad_gpu, bad_content, skipped_content, bad_seq, col_err).
+    Returns (total_rows, valid_samples, seqs, bad_layout, bad_gpu, bad_readback,
+             pass_content, fail_content, skipped_content, readback_err_content, bad_seq, col_err).
     """
     if not path or not os.path.exists(path):
-        return None, [], [], 0, 0, 0, 0, 'raw CSV file missing'
+        return None, [], [], 0, 0, 0, 0, 0, 0, 0, 0, 'raw CSV file missing'
     required_cols = {
         'frame', 'seq', 'size_bytes', 'backend',
         'callback_latency_ms', 'device_op_ms',
-        value_col, 'gpu_op_ok', 'content_valid',
+        value_col, 'layout_ok', 'gpu_op_ok',
+        'verification_readback_ok', 'content_status',
     }
     total_rows = 0
     valid_samples = []
     seqs = []
+    bad_layout = 0
     bad_gpu = 0
-    bad_content = 0
+    bad_readback = 0
+    pass_content = 0
+    fail_content = 0
     skipped_content = 0
+    readback_err_content = 0
     bad_seq = 0
     try:
         with open(path, 'r', newline='') as f:
             reader = csv.DictReader(f)
             if not reader.fieldnames or not required_cols.issubset(set(reader.fieldnames)):
                 missing = sorted(required_cols - set(reader.fieldnames or []))
-                return None, [], [], 0, 0, 0, 0, f'missing raw CSV column(s): {missing}'
+                return None, [], [], 0, 0, 0, 0, 0, 0, 0, 0, f'missing raw CSV column(s): {missing}'
             for row in reader:
                 total_rows += 1
                 seq_val = parse_int(row.get('seq'))
@@ -237,15 +243,24 @@ def load_raw_latency_csv(path, value_col, ok_col='gpu_op_ok'):
                 else:
                     seqs.append(seq_val)
 
-                gpu_ok_str = (row.get('gpu_op_ok') or '').strip()
-                if gpu_ok_str != '1':
+                if (row.get('layout_ok') or '').strip() != '1':
+                    bad_layout += 1
+
+                if (row.get('gpu_op_ok') or '').strip() != '1':
                     bad_gpu += 1
 
-                c_str = (row.get('content_valid') or '').strip().upper()
-                if c_str == 'SKIPPED':
+                if (row.get('verification_readback_ok') or '').strip() != '1':
+                    bad_readback += 1
+
+                c_str = (row.get('content_status') or '').strip().upper()
+                if c_str == 'PASS':
+                    pass_content += 1
+                elif c_str == 'SKIPPED':
                     skipped_content += 1
-                elif c_str != 'PASS':
-                    bad_content += 1
+                elif c_str == 'READBACK_ERROR':
+                    readback_err_content += 1
+                else:
+                    fail_content += 1
 
                 if ok_col is not None and (row.get(ok_col) or '').strip() != '1':
                     continue
@@ -253,26 +268,39 @@ def load_raw_latency_csv(path, value_col, ok_col='gpu_op_ok'):
                 if val is not None:
                     valid_samples.append(val)
     except Exception as exc:
-        return None, [], [], 0, 0, 0, 0, f'error reading raw CSV: {exc}'
-    return total_rows, valid_samples, seqs, bad_gpu, bad_content, skipped_content, bad_seq, None
+        return None, [], [], 0, 0, 0, 0, 0, 0, 0, 0, f'error reading raw CSV: {exc}'
+    return (
+        total_rows, valid_samples, seqs,
+        bad_layout, bad_gpu, bad_readback,
+        pass_content, fail_content, skipped_content, readback_err_content,
+        bad_seq, None,
+    )
 
 
 def validate_iteration_subscriber(
     role_label, recv_frames, expected_msgs, mean_ms,
-    dropped, dups, ooo, oor, failed_gpu, failed_verify,
+    dropped, dups, ooo, oor, failed_layout, failed_gpu, failed_readback, failed_verify,
     raw_path, ready_col, e2e_col=None,
     pub_failed_ops=None, pub_succ_measured=None, pub_final_seq=None,
-    warmup_msgs=10,
+    warmup_msgs=10, verification_mode='correctness',
 ):
     """Fail-closed validation of one subscriber's iteration results and publisher telemetry."""
-    total_raw, samples, seqs, bad_gpu, bad_content, skipped_content, bad_seq, col_err = load_raw_latency_csv(
-        raw_path, ready_col, 'gpu_op_ok')
+    if verification_mode not in ('correctness', 'performance'):
+        return f"invalid verification_mode '{verification_mode}'", [], []
+
+    (
+        total_raw, samples, seqs,
+        bad_layout, bad_gpu, bad_readback,
+        pass_content, fail_content, skipped_content, readback_err_content,
+        bad_seq, col_err,
+    ) = load_raw_latency_csv(raw_path, ready_col, 'gpu_op_ok')
     if col_err is not None:
         return f"{role_label} {col_err}", samples, []
 
     e2e_samples = []
     if e2e_col:
-        _, e2e_samples, _, _, _, _, _, e2e_err = load_raw_latency_csv(raw_path, e2e_col, 'gpu_op_ok')
+        _, e2e_samples, _, _, _, _, _, _, _, _, _, e2e_err = load_raw_latency_csv(
+            raw_path, e2e_col, 'gpu_op_ok')
         if e2e_err is not None:
             return f"{role_label} Metric B {e2e_err}", samples, e2e_samples
 
@@ -291,16 +319,43 @@ def validate_iteration_subscriber(
             f"{role_label} sequence error (dropped={dropped}, dup={dups}, ooo={ooo}, oor={oor}, bad_seq={bad_seq})",
             samples, e2e_samples,
         )
-    if failed_gpu is None or failed_verify is None:
+    if any(v is None for v in (failed_layout, failed_gpu, failed_readback, failed_verify)):
         return (
             f"{role_label} missing failure counter(s) in summary CSV",
             samples, e2e_samples,
         )
-    if failed_gpu != 0 or failed_verify != 0 or bad_gpu != 0 or bad_content != 0 or skipped_content != 0:
+    if failed_layout != 0 or bad_layout != 0:
         return (
-            f"{role_label} validation failure (gpu={failed_gpu}/{bad_gpu}, content_fail={failed_verify}/{bad_content}, content_skipped={skipped_content})",
+            f"{role_label} layout failure (summary={failed_layout}, raw={bad_layout})",
             samples, e2e_samples,
         )
+    if failed_gpu != 0 or bad_gpu != 0:
+        return (
+            f"{role_label} GPU/buffer op failure (summary={failed_gpu}, raw={bad_gpu})",
+            samples, e2e_samples,
+        )
+    if failed_readback != 0 or bad_readback != 0 or readback_err_content != 0:
+        return (
+            f"{role_label} verification readback error (summary={failed_readback}, raw_rb={bad_readback}, status_err={readback_err_content})",
+            samples, e2e_samples,
+        )
+    if failed_verify != 0 or fail_content != 0:
+        return (
+            f"{role_label} content verification failed (summary={failed_verify}, raw_fail={fail_content})",
+            samples, e2e_samples,
+        )
+    if verification_mode == 'correctness':
+        if pass_content != expected_msgs or skipped_content != 0:
+            return (
+                f"{role_label} correctness mode requires all PASS (pass={pass_content}, skipped={skipped_content}, expected={expected_msgs})",
+                samples, e2e_samples,
+            )
+    else:
+        if skipped_content != expected_msgs or pass_content != 0:
+            return (
+                f"{role_label} performance mode requires all SKIPPED (skipped={skipped_content}, pass={pass_content}, expected={expected_msgs})",
+                samples, e2e_samples,
+            )
     if pub_failed_ops is None or pub_succ_measured is None or pub_final_seq is None:
         return (
             f"{role_label} missing publisher telemetry in summary CSV",
@@ -463,13 +518,14 @@ def build_pooled_row(avg_row, header, kind, cu_stats, fb_stats, e2e_cu_stats):
     return pooled_row
 
 
-def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag):
+def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag, verification_mode='correctness'):
     b_name = cfg['name']
     b_label = cfg['label']
     kind = cfg['kind']
     expect_cu = cfg['expect_cu']
     expect_fb = cfg['expect_fb']
     is_both = expect_cu and expect_fb
+    verify_flag = 'true' if verification_mode == 'correctness' else 'false'
 
     rate_tag = f"{rate:g}".replace('.', 'p')
     stem = f"cuda_{b_name}_{width}x{height}_{rate_tag}hz_{max_msgs}msgs_{iterations}iter_{rmw_tag}"
@@ -527,6 +583,7 @@ def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag):
             f'rate:={rate:.1f}',
             f'max_msgs:={max_msgs}',
             f'csv_path:={tmp_path}',
+            f'verify_content:={verify_flag}',
         ]
         if cfg['mode_arg'] is not None:
             mode_key, mode_val = cfg['mode_arg']
@@ -577,7 +634,9 @@ def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag):
                     dups=parse_int(row.get('duplicate_frames')),
                     ooo=parse_int(row.get('out_of_order_frames')),
                     oor=parse_int(row.get('out_of_range_frames')),
+                    failed_layout=parse_int(row.get('failed_layout_count')),
                     failed_gpu=parse_int(row.get('failed_gpu_ops_count')),
+                    failed_readback=parse_int(row.get('failed_verify_readback_count')),
                     failed_verify=parse_int(row.get('failed_content_verify_count')),
                     raw_path=single_lat_path,
                     ready_col='gpu_ready_latency_ms',
@@ -585,6 +644,7 @@ def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag):
                     pub_failed_ops=parse_int(row.get('pub_failed_ops_count')),
                     pub_succ_measured=parse_int(row.get('pub_successful_measured')),
                     pub_final_seq=parse_int(row.get('pub_final_seq')),
+                    verification_mode=verification_mode,
                 )
                 if excl_reason is None:
                     if expect_cu:
@@ -605,7 +665,9 @@ def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag):
                         dups=parse_int(row.get('cuda_duplicates')),
                         ooo=parse_int(row.get('cuda_out_of_order')),
                         oor=parse_int(row.get('cuda_out_of_range')),
+                        failed_layout=parse_int(row.get('cuda_failed_layout')),
                         failed_gpu=parse_int(row.get('cuda_failed_gpu_ops')),
+                        failed_readback=parse_int(row.get('cuda_failed_readback')),
                         failed_verify=parse_int(row.get('cuda_failed_verify')),
                         raw_path=cu_lat_path,
                         ready_col='gpu_ready_latency_ms',
@@ -613,6 +675,7 @@ def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag):
                         pub_failed_ops=pub_failed_ops,
                         pub_succ_measured=pub_succ_measured,
                         pub_final_seq=pub_final_seq,
+                        verification_mode=verification_mode,
                     )
 
                 if excl_reason is None and expect_fb:
@@ -625,7 +688,9 @@ def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag):
                         dups=parse_int(row.get('fallback_duplicates')),
                         ooo=parse_int(row.get('fallback_out_of_order')),
                         oor=parse_int(row.get('fallback_out_of_range')),
+                        failed_layout=parse_int(row.get('fallback_failed_layout')),
                         failed_gpu=parse_int(row.get('fallback_failed_gpu_ops')),
+                        failed_readback=parse_int(row.get('fallback_failed_readback')),
                         failed_verify=parse_int(row.get('fallback_failed_verify')),
                         raw_path=fb_lat_path,
                         ready_col='host_ready_latency_ms',
@@ -633,6 +698,7 @@ def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag):
                         pub_failed_ops=pub_failed_ops,
                         pub_succ_measured=pub_succ_measured,
                         pub_final_seq=pub_final_seq,
+                        verification_mode=verification_mode,
                     )
 
             if excl_reason is not None:
@@ -744,6 +810,11 @@ def main():
         type=validate_iterations, default=5,
         help="Number of iterations per benchmark type (default: 5)"
     )
+    parser.add_argument(
+        '--verification-mode', dest='verification_mode',
+        choices=['correctness', 'performance'], default='correctness',
+        help="Verification mode: 'correctness' (verify_content=true, requires PASS) or 'performance' (verify_content=false, requires SKIPPED)"
+    )
 
     args = parser.parse_args()
     rmw_tag = get_rmw_short_name()
@@ -753,7 +824,7 @@ def main():
 
     print("=" * 90)
     print(" CUDA BENCHMARK SUITE")
-    print(f" Resolution: {width}x{height} | Rate: {args.rate:.1f} Hz | Max Msgs: {args.max_msgs} | Iterations: {args.iterations} | RMW: {rmw_tag}")
+    print(f" Resolution: {width}x{height} | Rate: {args.rate:.1f} Hz | Max Msgs: {args.max_msgs} | Iterations: {args.iterations} | RMW: {rmw_tag} | Mode: {args.verification_mode}")
     if rmw_tag == 'fastrtps':
         print(" Fast DDS Transport: Default built-in transports (native SHM + UDPv4 enabled by default; distinct from CUDA IPC buffer backend)")
     print(f" Output Directory: {Path.cwd()}")
@@ -762,7 +833,7 @@ def main():
     results = []
     for cfg in BENCHMARK_TYPES:
         res = run_benchmark_type(
-            cfg, width, height, args.rate, args.max_msgs, args.iterations, rmw_tag)
+            cfg, width, height, args.rate, args.max_msgs, args.iterations, rmw_tag, args.verification_mode)
         results.append(res)
         time.sleep(1.0)
 

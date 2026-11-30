@@ -141,6 +141,12 @@ def merge_and_print_csv_results(*args, **kwargs):
     cuda_failed_gpu = cuda_data.get('failed_gpu_ops_count', '0') if cuda_data else 'N/A'
     fallback_failed_gpu = fallback_data.get('failed_gpu_ops_count', '0') if fallback_data else 'N/A'
 
+    cuda_failed_layout = cuda_data.get('failed_layout_count', '0') if cuda_data else 'N/A'
+    fallback_failed_layout = fallback_data.get('failed_layout_count', '0') if fallback_data else 'N/A'
+
+    cuda_failed_readback = cuda_data.get('failed_verify_readback_count', '0') if cuda_data else 'N/A'
+    fallback_failed_readback = fallback_data.get('failed_verify_readback_count', '0') if fallback_data else 'N/A'
+
     cuda_failed_verify = cuda_data.get('failed_content_verify_count', '0') if cuda_data else 'N/A'
     fallback_failed_verify = fallback_data.get('failed_content_verify_count', '0') if fallback_data else 'N/A'
 
@@ -223,7 +229,9 @@ def merge_and_print_csv_results(*args, **kwargs):
         'cuda_duplicates', 'fallback_duplicates',
         'cuda_out_of_order', 'fallback_out_of_order',
         'cuda_out_of_range', 'fallback_out_of_range',
+        'cuda_failed_layout', 'fallback_failed_layout',
         'cuda_failed_gpu_ops', 'fallback_failed_gpu_ops',
+        'cuda_failed_readback', 'fallback_failed_readback',
         'cuda_failed_verify', 'fallback_failed_verify',
         'pub_failed_ops_count', 'pub_successful_measured', 'pub_final_seq',
         'cuda_cb_p50_ms', 'cuda_cb_p95_ms', 'cuda_cb_p99_ms', 'cuda_cb_mean_ms', 'cuda_cb_min_ms', 'cuda_cb_max_ms', 'cuda_cb_std_ms', 'cuda_cb_outliers',
@@ -255,7 +263,9 @@ def merge_and_print_csv_results(*args, **kwargs):
         str(cuda_dups), str(fallback_dups),
         str(cuda_ooo), str(fallback_ooo),
         str(cuda_oor), str(fallback_oor),
+        str(cuda_failed_layout), str(fallback_failed_layout),
         str(cuda_failed_gpu), str(fallback_failed_gpu),
+        str(cuda_failed_readback), str(fallback_failed_readback),
         str(cuda_failed_verify), str(fallback_failed_verify),
         str(pub_failed_ops), str(pub_succ_measured), str(pub_final_seq),
         str(cuda_cb_p50), str(cuda_cb_p95), str(cuda_cb_p99), str(cuda_cb_mean), str(cuda_cb_min), str(cuda_cb_max), str(cuda_cb_std), str(cuda_cb_outliers),
@@ -447,6 +457,9 @@ def generate_launch_description():
     fallback_latency_csv_path_arg = DeclareLaunchArgument(
         'fallback_latency_csv_path', default_value='',
         description='Optional path to save raw per-frame fallback CPU latency CSV')
+    verify_content_arg = DeclareLaunchArgument(
+        'verify_content', default_value='true',
+        description='Whether subscribers verify payload bytes (true/false)')
 
     effective_max_msgs = PythonExpression([
         "'1000' if int('", LaunchConfiguration('max_msgs'), "') <= 0 else '",
@@ -481,7 +494,7 @@ def generate_launch_description():
             'result_prefix': 'cuda_sub',
             'use_cuda': True,
             'require_cuda': True,
-            'verify_content': True,
+            'verify_content': PythonExpression(["'", LaunchConfiguration('verify_content'), "'.strip().lower() == 'true'"]),
             'publish_diagnostics': False,
             'history_depth': LaunchConfiguration('history_depth'),
             'max_messages': effective_max_msgs,
@@ -505,7 +518,7 @@ def generate_launch_description():
             'result_prefix': 'fallback_sub',
             'use_cuda': False,
             'require_cuda': False,
-            'verify_content': True,
+            'verify_content': PythonExpression(["'", LaunchConfiguration('verify_content'), "'.strip().lower() == 'true'"]),
             'publish_diagnostics': False,
             'history_depth': LaunchConfiguration('history_depth'),
             'max_messages': effective_max_msgs,
@@ -612,6 +625,7 @@ def generate_launch_description():
         sub_mode_arg,
         cuda_latency_csv_path_arg,
         fallback_latency_csv_path_arg,
+        verify_content_arg,
         OpaqueFunction(function=init_csv_file),
         cuda_subscriber_node,
         fallback_subscriber_node,

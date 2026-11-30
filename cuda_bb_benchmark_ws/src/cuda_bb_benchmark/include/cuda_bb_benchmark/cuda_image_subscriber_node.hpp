@@ -87,7 +87,10 @@ private:
   std::vector<double> raw_e2e_gpu_ready_ms_;       // Per-frame Metric B latency (-1.0 if GPU op failed)
   std::vector<double> raw_device_op_ms_;           // Per-frame device op time (-1.0 if GPU op failed)
   std::vector<std::size_t> raw_seqs_;              // Publisher sequence number per measured frame
-  std::vector<std::string> raw_content_status_;    // Content verification status (PASS/FAIL/SKIPPED)
+  std::vector<bool> raw_layout_ok_;                // Image layout & size validity per measured frame
+  std::vector<bool> raw_gpu_op_ok_;                // CUDA/buffer operation validity per measured frame
+  std::vector<bool> raw_readback_ok_;              // Verification readback validity per measured frame
+  std::vector<std::string> raw_content_status_;    // Content status (PASS/FAIL/SKIPPED/READBACK_ERROR)
 
   // Reusable destination GPU buffer for CPU-backed transport (allocated once, never per frame)
   void * gpu_dest_buffer_{nullptr};
@@ -100,7 +103,9 @@ private:
   uint32_t last_width_{0};
   uint32_t last_height_{0};
   std::size_t last_payload_size_{0};
+  std::size_t failed_layout_count_{0};
   std::size_t failed_gpu_ops_count_{0};
+  std::size_t failed_verify_readback_count_{0};
   std::size_t failed_content_verify_count_{0};
 
   // Frame and sequence tracking for drop, duplicate, out-of-order, and out-of-range detection

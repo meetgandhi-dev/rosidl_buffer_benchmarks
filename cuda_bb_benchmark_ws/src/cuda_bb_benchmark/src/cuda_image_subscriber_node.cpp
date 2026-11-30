@@ -282,6 +282,18 @@ void CudaImageSubscriberNode::image_callback(sensor_msgs::msg::Image::ConstShare
   const std::size_t payload_size = msg->data.size();
   last_payload_size_ = payload_size;
 
+  std::size_t expected_payload_size = 0;
+  const bool layout_ok = validate_image_layout(
+    msg->width, msg->height, msg->step, msg->encoding, payload_size, expected_payload_size);
+  if (!layout_ok) {
+    all_valid_ = false;
+    RCLCPP_ERROR(
+      get_logger(),
+      "Invalid image layout/size on msg #%zu: %ux%u step=%u encoding='%s' actual=%zu B expected=%zu B",
+      received_count_, msg->width, msg->height, msg->step, msg->encoding.c_str(),
+      payload_size, expected_payload_size);
+  }
+
   if (backend == "cuda") {
     // CUDA path: native GPU buffer import without host staging
     const auto op_start = std::chrono::steady_clock::now();
@@ -405,33 +417,30 @@ void CudaImageSubscriberNode::image_callback(sensor_msgs::msg::Image::ConstShare
       backend.c_str(), received_count_);
   }
 
+  bool verification_readback_ok = true;
+  std::string content_status = "SKIPPED";
   bool content_valid = true;
   if (verify_content_) {
-    if (!gpu_op_ok) {
-      // Do not fall back to msg->data.data() if CUDA import or GPU operation failed
+    if (!layout_ok || !gpu_op_ok) {
+      // Do not read back or verify if layout or CUDA/buffer operation failed
+      verification_readback_ok = false;
       content_valid = false;
+      content_status = "READBACK_ERROR";
     } else if (payload_size > 0) {
       try {
-        const uint8_t expected_val = generate_sequence_byte(seq);
         if (backend == "cpu" && !use_cuda_) {
           const uint8_t * host_ptr = msg->data.data();
           if (host_ptr == nullptr) {
+            verification_readback_ok = false;
             content_valid = false;
+            content_status = "READBACK_ERROR";
             RCLCPP_ERROR(
               get_logger(),
               "No valid host pointer available for content verification on msg #%zu",
               received_count_);
           } else {
-            for (std::size_t i = 0; i < payload_size; ++i) {
-              if (host_ptr[i] != expected_val) {
-                content_valid = false;
-                RCLCPP_ERROR(
-                  get_logger(),
-                  "Content corruption at byte %zu: expected 0x%02x, got 0x%02x",
-                  i, expected_val, host_ptr[i]);
-                break;
-              }
-            }
+            content_valid = verify_host_seq_pattern(host_ptr, payload_size, seq);
+            content_status = content_valid ? "PASS" : "FAIL";
           }
         } else {
           const void * gpu_src_ptr = (backend == "cuda") ?
@@ -439,7 +448,9 @@ void CudaImageSubscriberNode::image_callback(sensor_msgs::msg::Image::ConstShare
             gpu_dest_buffer_;
 
           if (gpu_src_ptr == nullptr) {
+            verification_readback_ok = false;
             content_valid = false;
+            content_status = "READBACK_ERROR";
             RCLCPP_ERROR(
               get_logger(),
               "No valid GPU pointer available for content verification on msg #%zu",
@@ -450,7 +461,9 @@ void CudaImageSubscriberNode::image_callback(sensor_msgs::msg::Image::ConstShare
               host_buffer.data(), gpu_src_ptr, payload_size,
               cudaMemcpyDeviceToHost, stream_);
             if (d2h_err != cudaSuccess) {
+              verification_readback_ok = false;
               content_valid = false;
+              content_status = "READBACK_ERROR";
               RCLCPP_ERROR(
                 get_logger(),
                 "cudaMemcpyAsync(D2H) failed during verification on msg #%zu: %s",
@@ -458,41 +471,40 @@ void CudaImageSubscriberNode::image_callback(sensor_msgs::msg::Image::ConstShare
             } else {
               cudaError_t sync_err = cudaStreamSynchronize(stream_);
               if (sync_err != cudaSuccess) {
+                verification_readback_ok = false;
                 content_valid = false;
+                content_status = "READBACK_ERROR";
                 RCLCPP_ERROR(
                   get_logger(),
                   "cudaStreamSynchronize failed during verification on msg #%zu: %s",
                   received_count_, cudaGetErrorString(sync_err));
               } else {
-                for (std::size_t i = 0; i < payload_size; ++i) {
-                  if (host_buffer[i] != expected_val) {
-                    content_valid = false;
-                    RCLCPP_ERROR(
-                      get_logger(),
-                      "Content corruption at byte %zu: expected 0x%02x, got 0x%02x",
-                      i, expected_val, host_buffer[i]);
-                    break;
-                  }
-                }
+                content_valid = verify_host_seq_pattern(host_buffer.data(), payload_size, seq);
+                content_status = content_valid ? "PASS" : "FAIL";
               }
             }
           }
         }
       } catch (const std::exception & e) {
+        verification_readback_ok = false;
         content_valid = false;
+        content_status = "READBACK_ERROR";
         RCLCPP_ERROR(
           get_logger(),
           "Exception verifying GPU buffer on msg #%zu: %s",
           received_count_, e.what());
       }
+    } else {
+      content_status = "PASS";
     }
   }
 
-  if (!backend_valid || !gpu_op_ok || !content_valid) {
+  if (!backend_valid || !layout_ok || !gpu_op_ok || !verification_readback_ok || !content_valid) {
     all_valid_ = false;
-    if (!content_valid) {
+    if (content_status == "FAIL") {
       RCLCPP_ERROR(
-        get_logger(), "Message #%zu content verification failed!", received_count_);
+        get_logger(), "Message #%zu content verification failed (64-bit seq/pattern mismatch)!",
+        received_count_);
     }
   }
 
@@ -533,10 +545,14 @@ void CudaImageSubscriberNode::image_callback(sensor_msgs::msg::Image::ConstShare
       // Callback-entry latency is recorded for every unique in-range measured frame
       callback_latencies_ms_.push_back(cb_latency_ms);
       raw_seqs_.push_back(seq);
-      const std::string content_status =
-        !verify_content_ ? "SKIPPED" : (content_valid ? "PASS" : "FAIL");
+      raw_layout_ok_.push_back(layout_ok);
+      raw_gpu_op_ok_.push_back(backend_valid && gpu_op_ok);
+      raw_readback_ok_.push_back(verification_readback_ok);
       raw_content_status_.push_back(content_status);
-      if (backend_valid && gpu_op_ok) {
+      if (!layout_ok) {
+        ++failed_layout_count_;
+      }
+      if (backend_valid && layout_ok && gpu_op_ok) {
         buffer_ready_latencies_ms_.push_back(buf_ready_latency_ms);
         e2e_buffer_ready_latencies_ms_.push_back(e2e_buf_ready_latency_ms);
         latencies_ms_.push_back(buf_ready_latency_ms);
@@ -552,7 +568,10 @@ void CudaImageSubscriberNode::image_callback(sensor_msgs::msg::Image::ConstShare
         raw_e2e_gpu_ready_ms_.push_back(-1.0);
         raw_device_op_ms_.push_back(-1.0);
       }
-      if (verify_content_ && !content_valid) {
+      if (verify_content_ && !verification_readback_ok) {
+        ++failed_verify_readback_count_;
+      }
+      if (verify_content_ && content_status == "FAIL") {
         ++failed_content_verify_count_;
       }
 
@@ -725,8 +744,9 @@ void CudaImageSubscriberNode::write_summary_report(
     target_hz_, actual_pub_hz, actual_recv_hz);
   RCLCPP_INFO(get_logger(), " Frames:      Published: %zu | Received: %zu | Dropped: %zu (%.2f%% loss) | Dup: %zu | OOO: %zu | OOR: %zu | Warm-up: %d",
     total_published, measured_frames, lost_frames, frame_loss_pct, duplicate_frames, out_of_order_frames, out_of_range_frames, warmup_messages_);
-  RCLCPP_INFO(get_logger(), " Failures:    GPU Operation Failed: %zu | Content Verification Failed: %zu | Pub Ops Failed: %zu",
-    failed_gpu_ops_count_, failed_content_verify_count_, pub_failed_ops_count_);
+  RCLCPP_INFO(get_logger(), " Failures:    Layout: %zu | GPU Op: %zu | Readback: %zu | Content Mismatch: %zu | Pub Ops: %zu (verify_content=%s)",
+    failed_layout_count_, failed_gpu_ops_count_, failed_verify_readback_count_,
+    failed_content_verify_count_, pub_failed_ops_count_, verify_content_ ? "true" : "false");
   RCLCPP_INFO(get_logger(), " Latency (ms):");
   RCLCPP_INFO(get_logger(), "   [1] Callback Entry Latency (Pub-to-Callback Entry):");
   RCLCPP_INFO(get_logger(), "     P50:  %.3f | P95: %.3f | P99: %.3f", cb_stats.p50_ms, cb_stats.p95_ms, cb_stats.p99_ms);
@@ -807,7 +827,7 @@ void CudaImageSubscriberNode::write_summary_report(
             << "total_published_frames,total_received_frames,dropped_frames,frame_loss_pct,"
             << "duplicate_frames,out_of_order_frames,out_of_range_frames,"
             << "pub_failed_ops_count,pub_successful_measured,pub_final_seq,"
-            << "failed_gpu_ops_count,failed_content_verify_count,"
+            << "failed_layout_count,failed_gpu_ops_count,failed_verify_readback_count,failed_content_verify_count,"
             << "cb_mean_latency_ms,cb_min_latency_ms,cb_p50_latency_ms,cb_p95_latency_ms,cb_p99_latency_ms,cb_max_latency_ms,cb_std_dev_ms,cb_outliers_3sigma_count,"
             << "br_mean_latency_ms,br_min_latency_ms,br_p50_latency_ms,br_p95_latency_ms,br_p99_latency_ms,br_max_latency_ms,br_std_dev_ms,br_outliers_3sigma_count,"
             << "e2e_br_mean_latency_ms,e2e_br_min_latency_ms,e2e_br_p50_latency_ms,e2e_br_p95_latency_ms,e2e_br_p99_latency_ms,e2e_br_max_latency_ms,e2e_br_std_dev_ms,e2e_br_outliers_3sigma_count,"
@@ -832,7 +852,9 @@ void CudaImageSubscriberNode::write_summary_report(
           << pub_failed_ops_count_ << ","
           << pub_successful_measured_ << ","
           << pub_final_seq_ << ","
+          << failed_layout_count_ << ","
           << failed_gpu_ops_count_ << ","
+          << failed_verify_readback_count_ << ","
           << failed_content_verify_count_ << ","
           << std::fixed << std::setprecision(3) << cb_stats.mean_ms << ","
           << std::fixed << std::setprecision(3) << cb_stats.min_ms << ","
@@ -919,13 +941,17 @@ void CudaImageSubscriberNode::write_summary_report(
       const std::string ready_col = use_cuda_ ? "gpu_ready_latency_ms" : "host_ready_latency_ms";
       const std::string e2e_ready_col = use_cuda_ ? "e2e_gpu_ready_latency_ms" : "e2e_host_ready_latency_ms";
       csv << "frame,seq,size_bytes,backend,callback_latency_ms,device_op_ms,"
-          << ready_col << "," << e2e_ready_col << ",gpu_op_ok,content_valid\n";
+          << ready_col << "," << e2e_ready_col
+          << ",layout_ok,gpu_op_ok,verification_readback_ok,content_status\n";
       for (std::size_t i = 0; i < callback_latencies_ms_.size(); ++i) {
         const std::size_t frame_seq = (i < raw_seqs_.size()) ? raw_seqs_[i] : (i + 1);
         const double op_ms = (i < raw_device_op_ms_.size()) ? raw_device_op_ms_[i] : -1.0;
         const double br_ms = (i < raw_gpu_ready_ms_.size()) ? raw_gpu_ready_ms_[i] : -1.0;
         const double e2e_br_ms = (i < raw_e2e_gpu_ready_ms_.size()) ? raw_e2e_gpu_ready_ms_[i] : -1.0;
-        const bool ok = (op_ms >= 0.0 && br_ms >= 0.0);
+        const bool l_ok = (i < raw_layout_ok_.size()) ? raw_layout_ok_[i] : false;
+        const bool g_ok = (i < raw_gpu_op_ok_.size()) ? raw_gpu_op_ok_[i] : (op_ms >= 0.0 && br_ms >= 0.0);
+        const bool r_ok = (i < raw_readback_ok_.size()) ? raw_readback_ok_[i] : true;
+        const bool ok = (l_ok && g_ok && op_ms >= 0.0 && br_ms >= 0.0);
         const std::string c_status = (i < raw_content_status_.size()) ?
           raw_content_status_[i] : (verify_content_ ? "FAIL" : "SKIPPED");
         csv << (i + 1) << "," << frame_seq << "," << size_bytes << "," << backend << ","
@@ -933,11 +959,14 @@ void CudaImageSubscriberNode::write_summary_report(
         if (ok) {
           csv << std::fixed << std::setprecision(3) << op_ms << ","
               << std::fixed << std::setprecision(3) << br_ms << ","
-              << std::fixed << std::setprecision(3) << e2e_br_ms << ",1,";
+              << std::fixed << std::setprecision(3) << e2e_br_ms << ",";
         } else {
-          csv << "N/A,N/A,N/A,0,";
+          csv << "N/A,N/A,N/A,";
         }
-        csv << c_status << "\n";
+        csv << (l_ok ? "1" : "0") << ","
+            << (g_ok ? "1" : "0") << ","
+            << (r_ok ? "1" : "0") << ","
+            << c_status << "\n";
       }
     }
   }

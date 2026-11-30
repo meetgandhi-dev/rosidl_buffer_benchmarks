@@ -148,8 +148,14 @@ void CudaImagePublisherNode::publish_timer_callback()
   }
 
   const std::size_t seq = sequence_ + 1u;
-  const size_t bytes_per_pixel = (encoding_ == "rgb8" || encoding_ == "bgr8") ? 3u :
-    ((encoding_ == "rgba8" || encoding_ == "bgra8") ? 4u : 1u);
+  std::size_t bytes_per_pixel = 0;
+  if (image_width_ <= 0 || image_height_ <= 0 || !encoding_bytes_per_pixel(encoding_, bytes_per_pixel)) {
+    RCLCPP_ERROR(
+      get_logger(), "Invalid publisher image layout: %dx%d encoding='%s'; skipping publish.",
+      image_width_, image_height_, encoding_.c_str());
+    ++failed_pub_ops_count_;
+    return;
+  }
   const std::size_t payload_size = static_cast<std::size_t>(image_width_) * image_height_ * bytes_per_pixel;
 
   sensor_msgs::msg::Image msg;
@@ -162,6 +168,8 @@ void CudaImagePublisherNode::publish_timer_callback()
   msg.step = static_cast<std::uint32_t>(image_width_ * bytes_per_pixel);
 
   const uint8_t pattern_byte = generate_sequence_byte(seq);
+  uint8_t seq_prefix[8] = {0};
+  encode_u64_le(static_cast<std::uint64_t>(seq), seq_prefix);
 
   if (use_cuda_) {
     // Allocate CUDA buffer through cuda_buffer_backend pool
@@ -184,7 +192,17 @@ void CudaImagePublisherNode::publish_timer_callback()
           RCLCPP_ERROR(
             get_logger(), "cudaMemsetAsync failed on msg #%zu: %s; skipping publish.",
             seq, cudaGetErrorString(err));
-        } else {
+        } else if (payload_size >= 8u) {
+          err = cudaMemcpyAsync(
+            dev_ptr, seq_prefix, 8u, cudaMemcpyHostToDevice, stream_);
+          if (err != cudaSuccess) {
+            cuda_pub_ok = false;
+            RCLCPP_ERROR(
+              get_logger(), "cudaMemcpyAsync(seq_prefix) failed on msg #%zu: %s; skipping publish.",
+              seq, cudaGetErrorString(err));
+          }
+        }
+        if (cuda_pub_ok) {
           err = cudaStreamSynchronize(stream_);
           if (err != cudaSuccess) {
             cuda_pub_ok = false;
@@ -235,12 +253,22 @@ void CudaImagePublisherNode::publish_timer_callback()
           RCLCPP_ERROR(
             get_logger(), "cudaMemsetAsync failed on staging buffer msg #%zu: %s; skipping publish.",
             seq, cudaGetErrorString(err));
-        } else {
+        } else if (payload_size >= 8u) {
+          err = cudaMemcpyAsync(
+            gpu_src_buffer_, seq_prefix, 8u, cudaMemcpyHostToDevice, stream_);
+          if (err != cudaSuccess) {
+            cpu_pub_ok = false;
+            RCLCPP_ERROR(
+              get_logger(), "cudaMemcpyAsync(seq_prefix) failed on staging buffer msg #%zu: %s; skipping publish.",
+              seq, cudaGetErrorString(err));
+          }
+        }
+        if (cpu_pub_ok) {
           err = cudaStreamSynchronize(stream_);
           if (err != cudaSuccess) {
             cpu_pub_ok = false;
             RCLCPP_ERROR(
-              get_logger(), "cudaStreamSynchronize failed after memset on msg #%zu: %s; skipping publish.",
+              get_logger(), "cudaStreamSynchronize failed after memset+prefix on msg #%zu: %s; skipping publish.",
               seq, cudaGetErrorString(err));
           } else if (msg.data.data() == nullptr) {
             cpu_pub_ok = false;

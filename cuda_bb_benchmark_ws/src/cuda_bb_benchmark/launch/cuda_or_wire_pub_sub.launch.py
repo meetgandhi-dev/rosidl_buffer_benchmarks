@@ -214,6 +214,9 @@ def generate_launch_description():
     latency_csv_path_arg = DeclareLaunchArgument(
         'latency_csv_path', default_value='',
         description='Optional path to save raw per-frame latency CSV')
+    verify_content_arg = DeclareLaunchArgument(
+        'verify_content', default_value='true',
+        description='Whether subscriber verifies payload bytes (true/false)')
 
     effective_max_msgs = PythonExpression([
         "'1000' if int('", LaunchConfiguration('max_msgs'), "') <= 0 else '",
@@ -236,7 +239,7 @@ def generate_launch_description():
             'result_prefix': 'cuda_bench',
             'use_cuda': True,
             'require_cuda': use_cuda,
-            'verify_content': True,
+            'verify_content': PythonExpression(["'", LaunchConfiguration('verify_content'), "'.strip().lower() == 'true'"]),
             'publish_diagnostics': False,
             'history_depth': LaunchConfiguration('history_depth'),
             'max_messages': effective_max_msgs,
@@ -301,6 +304,7 @@ def generate_launch_description():
         csv_path_arg,
         history_depth_arg,
         cuda_device_id_arg,
+        verify_content_arg,
         latency_csv_path_arg,
         OpaqueFunction(function=init_csv_file),
         subscriber_node,
