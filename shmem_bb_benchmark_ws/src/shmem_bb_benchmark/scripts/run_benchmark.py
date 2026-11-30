@@ -39,7 +39,7 @@ import time
 BENCHMARK_TYPES = [
     {
         'name': 'cpu_to_cpu',
-        'label': 'CPU to CPU (Standalone)',
+        'label': 'CPU -> CPU (Standalone over RMW; SHMEM disabled)',
         'launch': 'shmem_or_wire_pub_sub.launch.py',
         'kind': 'single',
         'mode_arg': ('mode', 'wire'),
@@ -48,7 +48,7 @@ BENCHMARK_TYPES = [
     },
     {
         'name': 'shmem_to_shmem',
-        'label': 'SHMEM to SHMEM (Standalone)',
+        'label': 'SHMEM -> SHMEM (Descriptor-Based Shared Allocation)',
         'launch': 'shmem_or_wire_pub_sub.launch.py',
         'kind': 'single',
         'mode_arg': ('mode', 'shared'),
@@ -56,21 +56,21 @@ BENCHMARK_TYPES = [
         'expect_fb': False,
     },
     {
-        'name': 'shmem_to_cpu',
-        'label': 'SHMEM to CPU (Standalone)',
-        'launch': 'shmem_fallback_two_subs.launch.py',
-        'kind': 'two_subs',
-        'mode_arg': ('sub_mode', 'cpu'),
-        'expect_shm': False,
-        'expect_fb': True,
-    },
-    {
         'name': 'shmem_to_cpu_and_shmem',
-        'label': 'SHMEM to CPU and SHMEM (Parallel)',
+        'label': 'SHMEM -> SHMEM + CPU (Parallel)',
         'launch': 'shmem_fallback_two_subs.launch.py',
         'kind': 'two_subs',
         'mode_arg': ('sub_mode', 'both'),
         'expect_shm': True,
+        'expect_fb': True,
+    },
+    {
+        'name': 'composable_cpu_to_cpu',
+        'label': 'Composable Intra-Process (rclcpp unique_ptr, SHMEM disabled)',
+        'launch': 'shmem_composable_pub_sub.launch.py',
+        'kind': 'single',
+        'mode_arg': None,
+        'expect_shm': False,
         'expect_fb': True,
     },
 ]
@@ -169,6 +169,7 @@ def calc_pooled_stats(samples):
         'std': std_v,
         'min': s[0],
         'max': s[-1],
+        'outliers': sum(1 for v in s if std_v > 0.0 and v > mean_v + 3.0 * std_v),
     }
 
 
@@ -190,6 +191,29 @@ def load_raw_latency_csv(path, value_col, ok_col):
     except Exception:
         return None, []
     return total_rows, valid_samples
+
+
+def append_raw_csv(src_path, dst_path, iteration):
+    """Append raw per-frame CSV rows to dst_path with an 'iteration' column."""
+    if not src_path or not os.path.exists(src_path):
+        return
+    with open(src_path, 'r', newline='') as f:
+        reader = csv.DictReader(f)
+        if not reader.fieldnames:
+            return
+        fieldnames = ['iteration'] + [c for c in reader.fieldnames if c != 'iteration']
+        rows = list(reader)
+    if not rows:
+        return
+    write_header = not os.path.exists(dst_path) or os.path.getsize(dst_path) == 0
+    with open(dst_path, 'a', newline='') as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        if write_header:
+            writer.writeheader()
+        for r in rows:
+            out = dict(r)
+            out['iteration'] = str(iteration)
+            writer.writerow(out)
 
 
 def compute_average_row(rows, header, kind, is_both):
@@ -225,23 +249,6 @@ def compute_average_row(rows, header, kind, is_both):
             else:
                 avg_row[col] = 'N/A'
 
-    if kind == 'two_subs':
-        for key in ('mean_speedup', 'p50_speedup', 'p99_speedup'):
-            avg_row[key] = 'N/A'
-        if is_both:
-            for metric, sp_key in (
-                ('mean_ms', 'mean_speedup'),
-                ('p50_ms', 'p50_speedup'),
-                ('p99_ms', 'p99_speedup'),
-            ):
-                try:
-                    shm = float(avg_row[f'shmem_{metric}'])
-                    fb = float(avg_row[f'fallback_{metric}'])
-                    if shm > 0:
-                        avg_row[sp_key] = f"{fb / shm:.2f}x"
-                except (ValueError, TypeError, KeyError):
-                    pass
-
     return avg_row
 
 
@@ -261,6 +268,7 @@ def build_pooled_row(avg_row, header, kind, shm_stats, fb_stats, is_both):
             pooled_row['min_latency_ms'] = f"{st['min']:.3f}"
             pooled_row['max_latency_ms'] = f"{st['max']:.3f}"
             pooled_row['std_dev_ms'] = f"{st['std']:.3f}"
+            pooled_row['outliers_3sigma_count'] = str(st['outliers'])
         return pooled_row
 
     if shm_stats is not None:
@@ -271,6 +279,7 @@ def build_pooled_row(avg_row, header, kind, shm_stats, fb_stats, is_both):
         pooled_row['shmem_min_ms'] = f"{shm_stats['min']:.3f}"
         pooled_row['shmem_max_ms'] = f"{shm_stats['max']:.3f}"
         pooled_row['shmem_std_ms'] = f"{shm_stats['std']:.3f}"
+        pooled_row['shmem_outliers'] = str(shm_stats['outliers'])
 
     if fb_stats is not None:
         pooled_row['fallback_p50_ms'] = f"{fb_stats['p50']:.3f}"
@@ -280,14 +289,7 @@ def build_pooled_row(avg_row, header, kind, shm_stats, fb_stats, is_both):
         pooled_row['fallback_min_ms'] = f"{fb_stats['min']:.3f}"
         pooled_row['fallback_max_ms'] = f"{fb_stats['max']:.3f}"
         pooled_row['fallback_std_ms'] = f"{fb_stats['std']:.3f}"
-
-    if is_both and shm_stats is not None and fb_stats is not None:
-        if shm_stats['mean'] > 0:
-            pooled_row['mean_speedup'] = f"{fb_stats['mean'] / shm_stats['mean']:.2f}x"
-        if shm_stats['p50'] > 0:
-            pooled_row['p50_speedup'] = f"{fb_stats['p50'] / shm_stats['p50']:.2f}x"
-        if shm_stats['p99'] > 0:
-            pooled_row['p99_speedup'] = f"{fb_stats['p99'] / shm_stats['p99']:.2f}x"
+        pooled_row['fallback_outliers'] = str(fb_stats['outliers'])
 
     return pooled_row
 
@@ -301,8 +303,21 @@ def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag):
     is_both = expect_shm and expect_fb
 
     rate_tag = f"{rate:g}".replace('.', 'p')
-    out_filename = f"shmem_{b_name}_{width}x{height}_{rate_tag}hz_{max_msgs}msgs_{iterations}iter_{rmw_tag}.csv"
+    stem = f"shmem_{b_name}_{width}x{height}_{rate_tag}hz_{max_msgs}msgs_{iterations}iter_{rmw_tag}"
+    out_filename = f"{stem}.csv"
     out_path = Path.cwd() / out_filename
+
+    raw_out_paths = {}
+    if kind == 'single':
+        raw_out_paths['single'] = Path.cwd() / f"{stem}_raw.csv"
+    else:
+        if expect_shm:
+            raw_out_paths['shmem'] = Path.cwd() / f"{stem}_shmem_raw.csv"
+        if expect_fb:
+            raw_out_paths['fallback'] = Path.cwd() / f"{stem}_fallback_raw.csv"
+    for rp in raw_out_paths.values():
+        if rp.exists():
+            rp.unlink()
 
     print("\n" + "#" * 90)
     print(f" BENCHMARK: {b_label} ({b_name})")
@@ -335,16 +350,17 @@ def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag):
                 with tempfile.NamedTemporaryFile(suffix=f'_{b_name}_it_{it}_fb_raw.csv', delete=False) as f:
                     fb_lat_path = f.name
 
-        mode_key, mode_val = cfg['mode_arg']
         cmd = [
             'ros2', 'launch', 'shmem_bb_benchmark', cfg['launch'],
             f'width:={width}',
             f'height:={height}',
             f'rate:={rate:.1f}',
             f'max_msgs:={max_msgs}',
-            f'{mode_key}:={mode_val}',
             f'csv_path:={tmp_path}',
         ]
+        if cfg['mode_arg'] is not None:
+            mode_key, mode_val = cfg['mode_arg']
+            cmd.append(f'{mode_key}:={mode_val}')
         if single_lat_path:
             cmd.append(f'latency_csv_path:={single_lat_path}')
         if shm_lat_path:
@@ -416,11 +432,6 @@ def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag):
                     elif not iter_fb_samples:
                         excl_reason = "CPU fallback raw CSV has 0 valid samples"
 
-                if excl_reason is None and not is_both:
-                    row['mean_speedup'] = 'N/A'
-                    row['p50_speedup'] = 'N/A'
-                    row['p99_speedup'] = 'N/A'
-
             if excl_reason is not None:
                 print(f"Excluding Iteration {it}: {excl_reason}")
                 excluded_iterations.append((it, excl_reason))
@@ -429,6 +440,13 @@ def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag):
             valid_rows.append(row)
             pooled_shm_samples.extend(iter_shm_samples)
             pooled_fb_samples.extend(iter_fb_samples)
+            if kind == 'single':
+                append_raw_csv(single_lat_path, raw_out_paths['single'], it)
+            else:
+                if expect_shm:
+                    append_raw_csv(shm_lat_path, raw_out_paths['shmem'], it)
+                if expect_fb:
+                    append_raw_csv(fb_lat_path, raw_out_paths['fallback'], it)
 
         except subprocess.CalledProcessError as err:
             reason = f"launch exited with status {err.returncode}"
@@ -479,6 +497,7 @@ def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag):
         'label': b_label,
         'ok': True,
         'csv_path': str(out_path),
+        'raw_csv_paths': [str(p) for p in raw_out_paths.values()],
         'valid_count': len(valid_rows),
         'excluded': excluded_iterations,
         'shm_stats': shm_stats,
@@ -518,6 +537,8 @@ def main():
     print("=" * 90)
     print(" SHMEM BENCHMARK SUITE")
     print(f" Resolution: {width}x{height} | Rate: {args.rate:.1f} Hz | Max Msgs: {args.max_msgs} | Iterations: {args.iterations} | RMW: {rmw_tag}")
+    if rmw_tag == 'fastrtps':
+        print(" Fast DDS Transport: Default built-in transports (native SHM + UDPv4 enabled by default; distinct from SHMEM buffer backend)")
     print(f" Output Directory: {Path.cwd()}")
     print("=" * 90)
 
@@ -530,6 +551,7 @@ def main():
 
     print("\n" + "=" * 90)
     print(" SHMEM BENCHMARK SUITE SUMMARY (POOLED RESULTS)")
+    print(" Endpoint: Callback-Entry Latency (t_cb_entry - t_pub)")
     print("=" * 90)
     any_failed = False
     for res in results:
@@ -548,17 +570,16 @@ def main():
             s = res['fb_stats']
             parts.append(
                 f"CPU(n={s['count']}): P50={s['p50']:.3f} P95={s['p95']:.3f} "
-                f"P99={s['p99']:.3f} Mean={s['mean']:.3f} Std={s['std']:.3f} ms"
+                f"P99={s['p99']:.3f} Mean={s['mean']:.3f} Std={s['std']:.3f} Outliers={s['outliers']} ms"
             )
-        if res.get('is_both') and res['shm_stats'] and res['fb_stats'] and res['shm_stats']['mean'] > 0:
-            sp = res['fb_stats']['mean'] / res['shm_stats']['mean']
-            parts.append(f"Speedup={sp:.2f}x")
         print(f" [{res['valid_count']}/{args.iterations} runs] {res['label']}")
         if res['excluded']:
             excl_str = '; '.join(f"iter {it}: {reason}" for it, reason in res['excluded'])
             print(f"   Excl : {excl_str}")
         print(f"   Stats: {' | '.join(parts)}")
         print(f"   CSV  : {res['csv_path']}")
+        if res.get('raw_csv_paths'):
+            print(f"   Raw  : {', '.join(res['raw_csv_paths'])}")
     print("=" * 90 + "\n")
 
     if any_failed:

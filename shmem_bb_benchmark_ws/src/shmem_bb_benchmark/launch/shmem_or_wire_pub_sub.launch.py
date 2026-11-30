@@ -159,7 +159,7 @@ def generate_launch_description():
         description='Publishing rate in Hz')
     mode_arg = DeclareLaunchArgument(
         'mode', default_value='shared',
-        description="Transport mode: 'shared' (SHM zero-copy) or 'wire' (standard DDS CPU copy)")
+        description="Transport mode: 'shared' (descriptor-based shared alloc) or 'wire' (CPU-backed RMW)")
     max_msgs_arg = DeclareLaunchArgument(
         'max_msgs', default_value='1000',
         description='Maximum messages to publish/receive (default: 1000; set 0 for continuous)')

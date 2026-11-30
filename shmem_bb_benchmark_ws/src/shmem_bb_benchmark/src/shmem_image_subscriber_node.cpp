@@ -311,6 +311,7 @@ void ShmemImageSubscriberNode::image_callback(sensor_msgs::msg::Image::ConstShar
 
     // Callback-entry latency is independent of data-access and backend-validation failures
     latencies_ms_.push_back(latency_ms);
+    raw_seqs_.push_back(seq);
     if (backend_valid && data_access_ok) {
       data_ready_latencies_ms_.push_back(data_ready_latency_ms);
       raw_data_ready_ms_.push_back(data_ready_latency_ms);
@@ -618,11 +619,12 @@ void ShmemImageSubscriberNode::write_summary_report(
   if (!latency_csv_path_.empty()) {
     std::ofstream csv(latency_csv_path_);
     if (csv.is_open()) {
-      csv << "frame,size_bytes,backend,callback_latency_ms,data_ready_latency_ms,data_access_ok\n";
+      csv << "frame,seq,size_bytes,backend,callback_latency_ms,data_ready_latency_ms,data_access_ok\n";
       for (std::size_t i = 0; i < latencies_ms_.size(); ++i) {
+        const std::size_t frame_seq = (i < raw_seqs_.size()) ? raw_seqs_[i] : (i + 1);
         const double dr_ms = (i < raw_data_ready_ms_.size()) ? raw_data_ready_ms_[i] : -1.0;
         const bool ok = (dr_ms >= 0.0);
-        csv << (i + 1) << "," << size_bytes << "," << backend << ","
+        csv << (i + 1) << "," << frame_seq << "," << size_bytes << "," << backend << ","
             << std::fixed << std::setprecision(3) << latencies_ms_[i] << ",";
         if (ok) {
           csv << std::fixed << std::setprecision(3) << dr_ms << ",1\n";

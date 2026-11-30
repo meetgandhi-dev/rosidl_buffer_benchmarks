@@ -39,7 +39,7 @@ import time
 BENCHMARK_TYPES = [
     {
         'name': 'cpu_to_cpu',
-        'label': 'CPU to CPU (Standalone)',
+        'label': 'CPU-Staged Inter-Process (RMW: Pub GPU->CPU, Sub CPU->GPU)',
         'launch': 'cuda_or_wire_pub_sub.launch.py',
         'kind': 'single',
         'mode_arg': ('mode', 'wire'),
@@ -48,7 +48,7 @@ BENCHMARK_TYPES = [
     },
     {
         'name': 'cuda_to_cuda',
-        'label': 'CUDA to CUDA (Standalone)',
+        'label': 'CUDA -> CUDA (CUDA IPC Shared GPU Allocation)',
         'launch': 'cuda_or_wire_pub_sub.launch.py',
         'kind': 'single',
         'mode_arg': ('mode', 'cuda'),
@@ -56,21 +56,21 @@ BENCHMARK_TYPES = [
         'expect_fb': False,
     },
     {
-        'name': 'cuda_to_cpu',
-        'label': 'CUDA to CPU (Standalone)',
-        'launch': 'cuda_fallback_two_subs.launch.py',
-        'kind': 'two_subs',
-        'mode_arg': ('sub_mode', 'cpu'),
-        'expect_cu': False,
-        'expect_fb': True,
-    },
-    {
         'name': 'cuda_to_cpu_and_cuda',
-        'label': 'CUDA to CPU and CUDA (Parallel)',
+        'label': 'CUDA -> CUDA + CPU (Parallel)',
         'launch': 'cuda_fallback_two_subs.launch.py',
         'kind': 'two_subs',
         'mode_arg': ('sub_mode', 'both'),
         'expect_cu': True,
+        'expect_fb': True,
+    },
+    {
+        'name': 'composable_cpu_to_cpu',
+        'label': 'CPU-Staged Intra-Process (rclcpp unique_ptr: Pub GPU->CPU, Sub CPU->GPU)',
+        'launch': 'cuda_composable_pub_sub.launch.py',
+        'kind': 'single',
+        'mode_arg': None,
+        'expect_cu': False,
         'expect_fb': True,
     },
 ]
@@ -169,6 +169,7 @@ def calc_pooled_stats(samples):
         'std': std_v,
         'min': s[0],
         'max': s[-1],
+        'outliers': sum(1 for v in s if std_v > 0.0 and v > mean_v + 3.0 * std_v),
     }
 
 
@@ -190,6 +191,29 @@ def load_raw_latency_csv(path, value_col, ok_col):
     except Exception:
         return None, []
     return total_rows, valid_samples
+
+
+def append_raw_csv(src_path, dst_path, iteration):
+    """Append raw per-frame CSV rows to dst_path with an 'iteration' column."""
+    if not src_path or not os.path.exists(src_path):
+        return
+    with open(src_path, 'r', newline='') as f:
+        reader = csv.DictReader(f)
+        if not reader.fieldnames:
+            return
+        fieldnames = ['iteration'] + [c for c in reader.fieldnames if c != 'iteration']
+        rows = list(reader)
+    if not rows:
+        return
+    write_header = not os.path.exists(dst_path) or os.path.getsize(dst_path) == 0
+    with open(dst_path, 'a', newline='') as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        if write_header:
+            writer.writeheader()
+        for r in rows:
+            out = dict(r)
+            out['iteration'] = str(iteration)
+            writer.writerow(out)
 
 
 def compute_average_row(rows, header, kind, is_both):
@@ -225,28 +249,10 @@ def compute_average_row(rows, header, kind, is_both):
             else:
                 avg_row[col] = 'N/A'
 
-    if kind == 'two_subs':
-        for key in ('mean_speedup', 'p50_speedup', 'p95_speedup', 'p99_speedup'):
-            avg_row[key] = 'N/A'
-        if is_both:
-            for metric, sp_key in (
-                ('mean_ms', 'mean_speedup'),
-                ('p50_ms', 'p50_speedup'),
-                ('p95_ms', 'p95_speedup'),
-                ('p99_ms', 'p99_speedup'),
-            ):
-                try:
-                    cu = float(avg_row[f'cuda_br_{metric}'])
-                    fb = float(avg_row[f'fallback_{metric}'])
-                    if cu > 0:
-                        avg_row[sp_key] = f"{fb / cu:.2f}x"
-                except (ValueError, TypeError, KeyError):
-                    pass
-
     return avg_row
 
 
-def build_pooled_row(avg_row, header, kind, cu_stats, fb_stats, is_both):
+def build_pooled_row(avg_row, header, kind, cu_stats, fb_stats, e2e_cu_stats):
     pooled_row = {col: 'N/A' for col in header}
     for col in ('backend', 'resolution', 'size_bytes', 'target_hz'):
         if col in avg_row:
@@ -262,6 +268,16 @@ def build_pooled_row(avg_row, header, kind, cu_stats, fb_stats, is_both):
             pooled_row['br_min_latency_ms'] = f"{st['min']:.3f}"
             pooled_row['br_max_latency_ms'] = f"{st['max']:.3f}"
             pooled_row['br_std_dev_ms'] = f"{st['std']:.3f}"
+            pooled_row['br_outliers_3sigma_count'] = str(st['outliers'])
+        if e2e_cu_stats is not None and 'e2e_br_mean_latency_ms' in header:
+            pooled_row['e2e_br_p50_latency_ms'] = f"{e2e_cu_stats['p50']:.3f}"
+            pooled_row['e2e_br_p95_latency_ms'] = f"{e2e_cu_stats['p95']:.3f}"
+            pooled_row['e2e_br_p99_latency_ms'] = f"{e2e_cu_stats['p99']:.3f}"
+            pooled_row['e2e_br_mean_latency_ms'] = f"{e2e_cu_stats['mean']:.3f}"
+            pooled_row['e2e_br_min_latency_ms'] = f"{e2e_cu_stats['min']:.3f}"
+            pooled_row['e2e_br_max_latency_ms'] = f"{e2e_cu_stats['max']:.3f}"
+            pooled_row['e2e_br_std_dev_ms'] = f"{e2e_cu_stats['std']:.3f}"
+            pooled_row['e2e_br_outliers_3sigma_count'] = str(e2e_cu_stats['outliers'])
         return pooled_row
 
     if cu_stats is not None:
@@ -272,6 +288,17 @@ def build_pooled_row(avg_row, header, kind, cu_stats, fb_stats, is_both):
         pooled_row['cuda_br_min_ms'] = f"{cu_stats['min']:.3f}"
         pooled_row['cuda_br_max_ms'] = f"{cu_stats['max']:.3f}"
         pooled_row['cuda_br_std_ms'] = f"{cu_stats['std']:.3f}"
+        pooled_row['cuda_br_outliers'] = str(cu_stats['outliers'])
+
+    if e2e_cu_stats is not None and 'cuda_e2e_br_mean_ms' in header:
+        pooled_row['cuda_e2e_br_p50_ms'] = f"{e2e_cu_stats['p50']:.3f}"
+        pooled_row['cuda_e2e_br_p95_ms'] = f"{e2e_cu_stats['p95']:.3f}"
+        pooled_row['cuda_e2e_br_p99_ms'] = f"{e2e_cu_stats['p99']:.3f}"
+        pooled_row['cuda_e2e_br_mean_ms'] = f"{e2e_cu_stats['mean']:.3f}"
+        pooled_row['cuda_e2e_br_min_ms'] = f"{e2e_cu_stats['min']:.3f}"
+        pooled_row['cuda_e2e_br_max_ms'] = f"{e2e_cu_stats['max']:.3f}"
+        pooled_row['cuda_e2e_br_std_ms'] = f"{e2e_cu_stats['std']:.3f}"
+        pooled_row['cuda_e2e_br_outliers'] = str(e2e_cu_stats['outliers'])
 
     if fb_stats is not None:
         pooled_row['fallback_p50_ms'] = f"{fb_stats['p50']:.3f}"
@@ -281,16 +308,7 @@ def build_pooled_row(avg_row, header, kind, cu_stats, fb_stats, is_both):
         pooled_row['fallback_min_ms'] = f"{fb_stats['min']:.3f}"
         pooled_row['fallback_max_ms'] = f"{fb_stats['max']:.3f}"
         pooled_row['fallback_std_ms'] = f"{fb_stats['std']:.3f}"
-
-    if is_both and cu_stats is not None and fb_stats is not None:
-        if cu_stats['mean'] > 0:
-            pooled_row['mean_speedup'] = f"{fb_stats['mean'] / cu_stats['mean']:.2f}x"
-        if cu_stats['p50'] > 0:
-            pooled_row['p50_speedup'] = f"{fb_stats['p50'] / cu_stats['p50']:.2f}x"
-        if cu_stats['p95'] > 0:
-            pooled_row['p95_speedup'] = f"{fb_stats['p95'] / cu_stats['p95']:.2f}x"
-        if cu_stats['p99'] > 0:
-            pooled_row['p99_speedup'] = f"{fb_stats['p99'] / cu_stats['p99']:.2f}x"
+        pooled_row['fallback_outliers'] = str(fb_stats['outliers'])
 
     return pooled_row
 
@@ -304,8 +322,21 @@ def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag):
     is_both = expect_cu and expect_fb
 
     rate_tag = f"{rate:g}".replace('.', 'p')
-    out_filename = f"cuda_{b_name}_{width}x{height}_{rate_tag}hz_{max_msgs}msgs_{iterations}iter_{rmw_tag}.csv"
+    stem = f"cuda_{b_name}_{width}x{height}_{rate_tag}hz_{max_msgs}msgs_{iterations}iter_{rmw_tag}"
+    out_filename = f"{stem}.csv"
     out_path = Path.cwd() / out_filename
+
+    raw_out_paths = {}
+    if kind == 'single':
+        raw_out_paths['single'] = Path.cwd() / f"{stem}_raw.csv"
+    else:
+        if expect_cu:
+            raw_out_paths['cuda'] = Path.cwd() / f"{stem}_cuda_raw.csv"
+        if expect_fb:
+            raw_out_paths['fallback'] = Path.cwd() / f"{stem}_fallback_raw.csv"
+    for rp in raw_out_paths.values():
+        if rp.exists():
+            rp.unlink()
 
     print("\n" + "#" * 90)
     print(f" BENCHMARK: {b_label} ({b_name})")
@@ -317,6 +348,7 @@ def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag):
     excluded_iterations = []
     pooled_cu_samples = []
     pooled_fb_samples = []
+    pooled_e2e_cu_samples = []
     header = None
 
     for it in range(1, iterations + 1):
@@ -338,16 +370,17 @@ def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag):
                 with tempfile.NamedTemporaryFile(suffix=f'_{b_name}_it_{it}_fb_raw.csv', delete=False) as f:
                     fb_lat_path = f.name
 
-        mode_key, mode_val = cfg['mode_arg']
         cmd = [
             'ros2', 'launch', 'cuda_bb_benchmark', cfg['launch'],
             f'width:={width}',
             f'height:={height}',
             f'rate:={rate:.1f}',
             f'max_msgs:={max_msgs}',
-            f'{mode_key}:={mode_val}',
             f'csv_path:={tmp_path}',
         ]
+        if cfg['mode_arg'] is not None:
+            mode_key, mode_val = cfg['mode_arg']
+            cmd.append(f'{mode_key}:={mode_val}')
         if single_lat_path:
             cmd.append(f'latency_csv_path:={single_lat_path}')
         if cu_lat_path:
@@ -377,12 +410,15 @@ def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag):
             excl_reason = None
             iter_cu_samples = []
             iter_fb_samples = []
+            iter_e2e_cu_samples = []
 
             if kind == 'single':
                 recv_frames = parse_int(row.get('total_received_frames'))
                 mean_ms = parse_float(row.get('br_mean_latency_ms'))
                 total_raw, samples = load_raw_latency_csv(
                     single_lat_path, 'gpu_ready_latency_ms', 'gpu_op_ok')
+                _, iter_e2e_cu_samples = load_raw_latency_csv(
+                    single_lat_path, 'e2e_gpu_ready_latency_ms', 'gpu_op_ok')
                 if not recv_frames or recv_frames <= 0 or mean_ms is None:
                     excl_reason = "subscriber incomplete (0 frames or missing metrics)"
                 elif total_raw is None or total_raw != recv_frames:
@@ -400,6 +436,8 @@ def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag):
                     cu_mean = parse_float(row.get('cuda_br_mean_ms'))
                     total_raw, iter_cu_samples = load_raw_latency_csv(
                         cu_lat_path, 'gpu_ready_latency_ms', 'gpu_op_ok')
+                    _, iter_e2e_cu_samples = load_raw_latency_csv(
+                        cu_lat_path, 'e2e_gpu_ready_latency_ms', 'gpu_op_ok')
                     if not cu_frames or cu_frames <= 0 or cu_mean is None:
                         excl_reason = "CUDA subscriber incomplete (0 frames or missing metrics)"
                     elif total_raw is None or total_raw != cu_frames:
@@ -411,19 +449,13 @@ def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag):
                     fb_frames = parse_int(row.get('fallback_received_frames'))
                     fb_mean = parse_float(row.get('fallback_mean_ms'))
                     total_raw, iter_fb_samples = load_raw_latency_csv(
-                        fb_lat_path, 'gpu_ready_latency_ms', 'gpu_op_ok')
+                        fb_lat_path, 'host_ready_latency_ms', 'gpu_op_ok')
                     if not fb_frames or fb_frames <= 0 or fb_mean is None:
                         excl_reason = "CPU fallback subscriber incomplete (0 frames or missing metrics)"
                     elif total_raw is None or total_raw != fb_frames:
                         excl_reason = f"CPU fallback raw sample count mismatch (raw={total_raw}, summary={fb_frames})"
                     elif not iter_fb_samples:
-                        excl_reason = "CPU fallback raw CSV has 0 valid GPU samples"
-
-                if excl_reason is None and not is_both:
-                    row['mean_speedup'] = 'N/A'
-                    row['p50_speedup'] = 'N/A'
-                    row['p95_speedup'] = 'N/A'
-                    row['p99_speedup'] = 'N/A'
+                        excl_reason = "CPU fallback raw CSV has 0 valid host samples"
 
             if excl_reason is not None:
                 print(f"Excluding Iteration {it}: {excl_reason}")
@@ -433,6 +465,14 @@ def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag):
             valid_rows.append(row)
             pooled_cu_samples.extend(iter_cu_samples)
             pooled_fb_samples.extend(iter_fb_samples)
+            pooled_e2e_cu_samples.extend(iter_e2e_cu_samples)
+            if kind == 'single':
+                append_raw_csv(single_lat_path, raw_out_paths['single'], it)
+            else:
+                if expect_cu:
+                    append_raw_csv(cu_lat_path, raw_out_paths['cuda'], it)
+                if expect_fb:
+                    append_raw_csv(fb_lat_path, raw_out_paths['fallback'], it)
 
         except subprocess.CalledProcessError as err:
             reason = f"launch exited with status {err.returncode}"
@@ -457,15 +497,17 @@ def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag):
             'excluded': excluded_iterations,
             'cu_stats': None,
             'fb_stats': None,
+            'e2e_cu_stats': None,
         }
 
     cu_stats = calc_pooled_stats(pooled_cu_samples) if expect_cu else None
     fb_stats = calc_pooled_stats(pooled_fb_samples) if expect_fb else None
+    e2e_cu_stats = calc_pooled_stats(pooled_e2e_cu_samples) if pooled_e2e_cu_samples else None
 
     avg_row = compute_average_row(valid_rows, header, kind, is_both)
     avg_row['iteration'] = 'AVERAGE_PER_RUN'
 
-    pooled_row = build_pooled_row(avg_row, header, kind, cu_stats, fb_stats, is_both)
+    pooled_row = build_pooled_row(avg_row, header, kind, cu_stats, fb_stats, e2e_cu_stats)
     pooled_row['iteration'] = 'POOLED_RESULTS'
 
     full_header = ['iteration'] + [h for h in header if h != 'iteration']
@@ -483,10 +525,12 @@ def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag):
         'label': b_label,
         'ok': True,
         'csv_path': str(out_path),
+        'raw_csv_paths': [str(p) for p in raw_out_paths.values()],
         'valid_count': len(valid_rows),
         'excluded': excluded_iterations,
         'cu_stats': cu_stats,
         'fb_stats': fb_stats,
+        'e2e_cu_stats': e2e_cu_stats,
         'is_both': is_both,
     }
 
@@ -522,6 +566,8 @@ def main():
     print("=" * 90)
     print(" CUDA BENCHMARK SUITE")
     print(f" Resolution: {width}x{height} | Rate: {args.rate:.1f} Hz | Max Msgs: {args.max_msgs} | Iterations: {args.iterations} | RMW: {rmw_tag}")
+    if rmw_tag == 'fastrtps':
+        print(" Fast DDS Transport: Default built-in transports (native SHM + UDPv4 enabled by default; distinct from CUDA IPC buffer backend)")
     print(f" Output Directory: {Path.cwd()}")
     print("=" * 90)
 
@@ -534,6 +580,7 @@ def main():
 
     print("\n" + "=" * 90)
     print(" CUDA BENCHMARK SUITE SUMMARY (POOLED RESULTS, BR = Buffer-Ready)")
+    print(" Endpoints: CUDA = GPU-Ready Latency | CPU-Staged = GPU-Ready (after H2D) | Parallel CPU = Host-Side Completion")
     print("=" * 90)
     any_failed = False
     for res in results:
@@ -545,24 +592,30 @@ def main():
         if res['cu_stats'] is not None:
             s = res['cu_stats']
             parts.append(
-                f"CUDA BR(n={s['count']}): P50={s['p50']:.3f} P95={s['p95']:.3f} "
-                f"P99={s['p99']:.3f} Mean={s['mean']:.3f} Std={s['std']:.3f} ms"
+                f"CUDA Pub-to-GPU-Ready [Metric A](n={s['count']}): P50={s['p50']:.3f} P95={s['p95']:.3f} "
+                f"P99={s['p99']:.3f} Mean={s['mean']:.3f} Std={s['std']:.3f} Outliers={s['outliers']} ms"
             )
         if res['fb_stats'] is not None:
             s = res['fb_stats']
+            fb_label = "Host-Ready" if res.get('is_both') else "CPU-Staged Pub-to-GPU-Ready [Metric A]"
             parts.append(
-                f"CPU BR(n={s['count']}): P50={s['p50']:.3f} P95={s['p95']:.3f} "
-                f"P99={s['p99']:.3f} Mean={s['mean']:.3f} Std={s['std']:.3f} ms"
+                f"{fb_label}(n={s['count']}): P50={s['p50']:.3f} P95={s['p95']:.3f} "
+                f"P99={s['p99']:.3f} Mean={s['mean']:.3f} Std={s['std']:.3f} Outliers={s['outliers']} ms"
             )
-        if res.get('is_both') and res['cu_stats'] and res['fb_stats'] and res['cu_stats']['mean'] > 0:
-            sp = res['fb_stats']['mean'] / res['cu_stats']['mean']
-            parts.append(f"Speedup={sp:.2f}x")
+        if res.get('e2e_cu_stats') is not None:
+            s = res['e2e_cu_stats']
+            parts.append(
+                f"End-to-End GPU-Ready [Metric B](n={s['count']}): P50={s['p50']:.3f} P95={s['p95']:.3f} "
+                f"P99={s['p99']:.3f} Mean={s['mean']:.3f} Std={s['std']:.3f} Outliers={s['outliers']} ms"
+            )
         print(f" [{res['valid_count']}/{args.iterations} runs] {res['label']}")
         if res['excluded']:
             excl_str = '; '.join(f"iter {it}: {reason}" for it, reason in res['excluded'])
             print(f"   Excl : {excl_str}")
         print(f"   Stats: {' | '.join(parts)}")
         print(f"   CSV  : {res['csv_path']}")
+        if res.get('raw_csv_paths'):
+            print(f"   Raw  : {', '.join(res['raw_csv_paths'])}")
     print("=" * 90 + "\n")
 
     if any_failed:

@@ -149,7 +149,17 @@ def merge_and_print_csv_results(*args, **kwargs):
     cuda_br_std = cuda_data.get('br_std_dev_ms', cuda_cb_std) if cuda_data else 'N/A'
     cuda_br_outliers = cuda_data.get('br_outliers_3sigma_count', cuda_cb_outliers) if cuda_data else 'N/A'
 
-    # Fallback latencies (wire / CPU copy)
+    # End-to-End GPU-ready latencies (Metric B: pre-D2H -> GPU-ready; equals Metric A for CUDA IPC)
+    cuda_e2e_br_p50 = cuda_data.get('e2e_br_p50_latency_ms', cuda_br_p50) if cuda_data else 'N/A'
+    cuda_e2e_br_p95 = cuda_data.get('e2e_br_p95_latency_ms', cuda_br_p95) if cuda_data else 'N/A'
+    cuda_e2e_br_p99 = cuda_data.get('e2e_br_p99_latency_ms', cuda_br_p99) if cuda_data else 'N/A'
+    cuda_e2e_br_mean = cuda_data.get('e2e_br_mean_latency_ms', cuda_br_mean) if cuda_data else 'N/A'
+    cuda_e2e_br_min = cuda_data.get('e2e_br_min_latency_ms', cuda_br_min) if cuda_data else 'N/A'
+    cuda_e2e_br_max = cuda_data.get('e2e_br_max_latency_ms', cuda_br_max) if cuda_data else 'N/A'
+    cuda_e2e_br_std = cuda_data.get('e2e_br_std_dev_ms', cuda_br_std) if cuda_data else 'N/A'
+    cuda_e2e_br_outliers = cuda_data.get('e2e_br_outliers_3sigma_count', cuda_br_outliers) if cuda_data else 'N/A'
+
+    # Fallback latencies (wire / CPU host-side completion)
     fallback_p50 = fallback_data.get('br_p50_latency_ms', fallback_data.get('p50_latency_ms', '0.0')) if fallback_data else 'N/A'
     fallback_p95 = fallback_data.get('br_p95_latency_ms', fallback_data.get('p95_latency_ms', '0.0')) if fallback_data else 'N/A'
     fallback_p99 = fallback_data.get('br_p99_latency_ms', fallback_data.get('p99_latency_ms', '0.0')) if fallback_data else 'N/A'
@@ -158,21 +168,6 @@ def merge_and_print_csv_results(*args, **kwargs):
     fallback_max = fallback_data.get('br_max_latency_ms', fallback_data.get('max_latency_ms', '0.0')) if fallback_data else 'N/A'
     fallback_std = fallback_data.get('br_std_dev_ms', fallback_data.get('std_dev_ms', '0.0')) if fallback_data else 'N/A'
     fallback_outliers = fallback_data.get('br_outliers_3sigma_count', fallback_data.get('outliers_3sigma_count', '0')) if fallback_data else 'N/A'
-
-    def calc_speedup(fb_str, cu_str):
-        try:
-            fb = float(fb_str)
-            cu = float(cu_str)
-            if cu > 0.0:
-                return f'{fb / cu:.2f}x'
-        except (ValueError, TypeError):
-            pass
-        return 'N/A'
-
-    p50_speedup = calc_speedup(fallback_p50, cuda_br_p50)
-    p95_speedup = calc_speedup(fallback_p95, cuda_br_p95)
-    p99_speedup = calc_speedup(fallback_p99, cuda_br_p99)
-    mean_speedup = calc_speedup(fallback_mean, cuda_br_mean)
 
     # CUDA import/sync vs CPU H2D overhead
     cuda_device_op = cuda_data.get('device_op_mean_ms', 'N/A') if cuda_data else 'N/A'
@@ -207,14 +202,15 @@ def merge_and_print_csv_results(*args, **kwargs):
         'cuda_dropped_frames', 'fallback_dropped_frames',
         'cuda_loss_pct', 'fallback_loss_pct',
         'cuda_cb_p50_ms', 'cuda_cb_p95_ms', 'cuda_cb_p99_ms', 'cuda_cb_mean_ms', 'cuda_cb_min_ms', 'cuda_cb_max_ms', 'cuda_cb_std_ms', 'cuda_cb_outliers',
-        'cuda_br_p50_ms', 'fallback_p50_ms', 'p50_speedup',
+        'cuda_br_p50_ms', 'fallback_p50_ms',
         'cuda_br_p95_ms', 'fallback_p95_ms',
-        'cuda_br_p99_ms', 'fallback_p99_ms', 'p99_speedup',
-        'cuda_br_mean_ms', 'fallback_mean_ms', 'mean_speedup',
+        'cuda_br_p99_ms', 'fallback_p99_ms',
+        'cuda_br_mean_ms', 'fallback_mean_ms',
         'cuda_br_min_ms', 'fallback_min_ms',
         'cuda_br_max_ms', 'fallback_max_ms',
         'cuda_br_std_ms', 'fallback_std_ms',
         'cuda_br_outliers', 'fallback_outliers',
+        'cuda_e2e_br_p50_ms', 'cuda_e2e_br_p95_ms', 'cuda_e2e_br_p99_ms', 'cuda_e2e_br_mean_ms', 'cuda_e2e_br_min_ms', 'cuda_e2e_br_max_ms', 'cuda_e2e_br_std_ms', 'cuda_e2e_br_outliers',
         'pub_cpu_mean_pct', 'pub_cpu_peak_pct',
         'cuda_sub_cpu_mean_pct', 'cuda_sub_cpu_peak_pct',
         'fallback_sub_cpu_mean_pct', 'fallback_sub_cpu_peak_pct',
@@ -232,14 +228,15 @@ def merge_and_print_csv_results(*args, **kwargs):
         str(cuda_lost), str(fallback_lost),
         str(cuda_loss_pct), str(fallback_loss_pct),
         str(cuda_cb_p50), str(cuda_cb_p95), str(cuda_cb_p99), str(cuda_cb_mean), str(cuda_cb_min), str(cuda_cb_max), str(cuda_cb_std), str(cuda_cb_outliers),
-        str(cuda_br_p50), str(fallback_p50), p50_speedup,
+        str(cuda_br_p50), str(fallback_p50),
         str(cuda_br_p95), str(fallback_p95),
-        str(cuda_br_p99), str(fallback_p99), p99_speedup,
-        str(cuda_br_mean), str(fallback_mean), mean_speedup,
+        str(cuda_br_p99), str(fallback_p99),
+        str(cuda_br_mean), str(fallback_mean),
         str(cuda_br_min), str(fallback_min),
         str(cuda_br_max), str(fallback_max),
         str(cuda_br_std), str(fallback_std),
         str(cuda_br_outliers), str(fallback_outliers),
+        str(cuda_e2e_br_p50), str(cuda_e2e_br_p95), str(cuda_e2e_br_p99), str(cuda_e2e_br_mean), str(cuda_e2e_br_min), str(cuda_e2e_br_max), str(cuda_e2e_br_std), str(cuda_e2e_br_outliers),
         str(pub_cpu_mean), str(pub_cpu_peak),
         str(cuda_sub_cpu_mean), str(cuda_sub_cpu_peak),
         str(fallback_sub_cpu_mean), str(fallback_sub_cpu_peak),
@@ -270,13 +267,15 @@ def merge_and_print_csv_results(*args, **kwargs):
         print(f'Error writing merged CSV to {csv_file}: {err}')
 
     # Output formatted comparison table
-    cu_col = "CUDA (Zero-Copy)" if expect_cuda else "CUDA (Disabled)"
-    fb_col = "Fallback (CPU / Wire)" if expect_fallback else "Fallback (Disabled)"
+    cu_col = "CUDA (IPC Shared)" if expect_cuda else "CUDA (Disabled)"
+    fb_col = "Fallback (CPU Host)" if expect_fallback else "Fallback (Disabled)"
 
     print('\n' + '=' * 105)
-    print(f' CUDA ZERO-COPY vs CPU FALLBACK BENCHMARK SUMMARY  [{resolution} @ {target_hz} Hz]')
+    print(f' CUDA IPC & CPU FALLBACK BENCHMARK SUMMARY  [{resolution} @ {target_hz} Hz]')
+    if expect_cuda and expect_fallback:
+        print(' Note: CUDA reports GPU-ready latency; CPU fallback reports host-side completion latency (no H2D copy).')
     print('=' * 105)
-    print(f" {'Metric':<28} | {cu_col:<22} | {fb_col:<22} | {'Speedup / Ratio'}")
+    print(f" {'Metric':<28} | {cu_col:<22} | {fb_col:<22} | {'Notes'}")
     print('-' * 105)
     print(f" {'Actual Publishing Rate':<28} | {str(actual_pub_fps) + ' FPS':<22} | {str(actual_pub_fps) + ' FPS':<22} | Target: {target_hz} Hz")
     cu_recv_str = f'{cuda_recv_fps} FPS' if cuda_recv_fps != 'N/A' else 'N/A'
@@ -302,19 +301,19 @@ def merge_and_print_csv_results(*args, **kwargs):
     fb_outlier_str = f'{fallback_outliers} frames' if fallback_outliers != 'N/A' else 'N/A'
     print(f" {'  Outliers (> 3-sigma)':<28} | {cu_cb_outlier_str:<22} | {fb_outlier_str:<22} |")
     print('-' * 105)
-    print(" [2] GPU-Ready Latency (Pub-to-Data Fully Available on Subscriber GPU):")
+    print(" [2] Buffer-Ready Latency (Metric A: Publish-to-GPU-Ready for CUDA | Host-Ready for Fallback):")
     cu_br_p50_str = f'{cuda_br_p50} ms' if cuda_br_p50 != 'N/A' else 'N/A'
     fb_p50_str = f'{fallback_p50} ms' if fallback_p50 != 'N/A' else 'N/A'
-    print(f" {'  P50 Latency (Median)':<28} | {cu_br_p50_str:<22} | {fb_p50_str:<22} | {p50_speedup}")
+    print(f" {'  P50 Latency (Median)':<28} | {cu_br_p50_str:<22} | {fb_p50_str:<22} |")
     cu_br_p95_str = f'{cuda_br_p95} ms' if cuda_br_p95 != 'N/A' else 'N/A'
     fb_p95_str = f'{fallback_p95} ms' if fallback_p95 != 'N/A' else 'N/A'
     print(f" {'  P95 Latency':<28} | {cu_br_p95_str:<22} | {fb_p95_str:<22} |")
     cu_br_p99_str = f'{cuda_br_p99} ms' if cuda_br_p99 != 'N/A' else 'N/A'
     fb_p99_str = f'{fallback_p99} ms' if fallback_p99 != 'N/A' else 'N/A'
-    print(f" {'  P99 Latency (Tail)':<28} | {cu_br_p99_str:<22} | {fb_p99_str:<22} | {p99_speedup}")
+    print(f" {'  P99 Latency (Tail)':<28} | {cu_br_p99_str:<22} | {fb_p99_str:<22} |")
     cu_br_mean_str = f'{cuda_br_mean} ms' if cuda_br_mean != 'N/A' else 'N/A'
     fb_mean_str = f'{fallback_mean} ms' if fallback_mean != 'N/A' else 'N/A'
-    print(f" {'  Mean Latency':<28} | {cu_br_mean_str:<22} | {fb_mean_str:<22} | {mean_speedup}")
+    print(f" {'  Mean Latency':<28} | {cu_br_mean_str:<22} | {fb_mean_str:<22} |")
     cu_br_min_str = f'{cuda_br_min} ms' if cuda_br_min != 'N/A' else 'N/A'
     fb_min_str = f'{fallback_min} ms' if fallback_min != 'N/A' else 'N/A'
     print(f" {'  Min Latency':<28} | {cu_br_min_str:<22} | {fb_min_str:<22} |")
@@ -328,6 +327,16 @@ def merge_and_print_csv_results(*args, **kwargs):
     cu_op_str = f'{cuda_device_op} ms' if cuda_device_op != 'N/A' else 'N/A'
     fb_op_str = f'{fallback_device_op} ms' if fallback_device_op != 'N/A' else 'N/A'
     print(f" {'  Device Op (H2D / Imp-Sync)':<28} | {cu_op_str:<22} | {fb_op_str:<22} | H2D copy vs CUDA import")
+    print('-' * 105)
+    print(" [2b] End-to-End GPU-Ready Latency (Metric B: Pre-D2H -> GPU-Ready):")
+    cu_e2e_pct = f'{cuda_e2e_br_p50} / {cuda_e2e_br_p95} / {cuda_e2e_br_p99} ms' if cuda_e2e_br_p50 != 'N/A' else 'N/A'
+    print(f" {'  P50 / P95 / P99':<28} | {cu_e2e_pct:<22} | {'N/A (No H2D)':<22} |")
+    cu_e2e_range = f'{cuda_e2e_br_mean} [{cuda_e2e_br_min}, {cuda_e2e_br_max}]' if cuda_e2e_br_mean != 'N/A' else 'N/A'
+    print(f" {'  Mean [Min, Max] Latency':<28} | {cu_e2e_range:<22} | {'N/A':<22} |")
+    cu_e2e_std_str = f'{cuda_e2e_br_std} ms' if cuda_e2e_br_std != 'N/A' else 'N/A'
+    print(f" {'  Std Dev (Jitter)':<28} | {cu_e2e_std_str:<22} | {'N/A':<22} |")
+    cu_e2e_out_str = f'{cuda_e2e_br_outliers} frames' if cuda_e2e_br_outliers != 'N/A' else 'N/A'
+    print(f" {'  Outliers (> 3-sigma)':<28} | {cu_e2e_out_str:<22} | {'N/A':<22} |")
     print('-' * 105)
     print(" System Resources:")
     pub_cpu_str = f'Mean: {pub_cpu_mean}% | Peak: {pub_cpu_peak}%' if pub_cpu_mean != 'N/A' else 'N/A'
@@ -463,7 +472,7 @@ def generate_launch_description():
         parameters=[{
             'topic': 'test_cuda_image',
             'result_prefix': 'fallback_sub',
-            'use_cuda': True,
+            'use_cuda': False,
             'require_cuda': False,
             'verify_content': True,
             'publish_diagnostics': False,

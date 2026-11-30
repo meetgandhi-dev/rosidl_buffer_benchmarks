@@ -75,6 +75,7 @@ private:
   std::vector<double> latencies_ms_;            // Callback-entry latency (primary transport metric)
   std::vector<double> data_ready_latencies_ms_; // Valid backend data-ready latencies (for stats)
   std::vector<double> raw_data_ready_ms_;       // Per-frame data-ready latency (-1.0 if access failed)
+  std::vector<std::size_t> raw_seqs_;           // Publisher sequence number per measured frame
 
   std::size_t received_count_{0};
   bool all_valid_{true};

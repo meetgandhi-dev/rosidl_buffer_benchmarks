@@ -180,20 +180,6 @@ def merge_and_print_csv_results(*args, **kwargs):
     fallback_sub_pss_mean = fallback_data.get('sub_pss_mean_mb', 'N/A') if fallback_data else 'N/A'
     fallback_sub_pss_peak = fallback_data.get('sub_pss_peak_mb', 'N/A') if fallback_data else 'N/A'
 
-    def calc_speedup(fb_str, shm_str):
-        try:
-            fb = float(fb_str)
-            shm = float(shm_str)
-            if shm > 0.0:
-                return f'{fb / shm:.2f}x'
-        except (ValueError, TypeError):
-            pass
-        return 'N/A'
-
-    p50_speedup = calc_speedup(fallback_p50, shmem_p50)
-    p99_speedup = calc_speedup(fallback_p99, shmem_p99)
-    mean_speedup = calc_speedup(fallback_mean, shmem_mean)
-
     merged_header = [
         'resolution', 'size_bytes', 'target_hz', 'actual_pub_fps',
         'shmem_recv_fps', 'fallback_recv_fps',
@@ -201,10 +187,10 @@ def merge_and_print_csv_results(*args, **kwargs):
         'shmem_received_frames', 'fallback_received_frames',
         'shmem_dropped_frames', 'fallback_dropped_frames',
         'shmem_loss_pct', 'fallback_loss_pct',
-        'shmem_p50_ms', 'fallback_p50_ms', 'p50_speedup',
+        'shmem_p50_ms', 'fallback_p50_ms',
         'shmem_p95_ms', 'fallback_p95_ms',
-        'shmem_p99_ms', 'fallback_p99_ms', 'p99_speedup',
-        'shmem_mean_ms', 'fallback_mean_ms', 'mean_speedup',
+        'shmem_p99_ms', 'fallback_p99_ms',
+        'shmem_mean_ms', 'fallback_mean_ms',
         'shmem_min_ms', 'fallback_min_ms',
         'shmem_max_ms', 'fallback_max_ms',
         'shmem_std_ms', 'fallback_std_ms',
@@ -229,10 +215,10 @@ def merge_and_print_csv_results(*args, **kwargs):
         str(shmem_frames), str(fallback_frames),
         str(shmem_lost), str(fallback_lost),
         str(shmem_loss_pct), str(fallback_loss_pct),
-        str(shmem_p50), str(fallback_p50), p50_speedup,
+        str(shmem_p50), str(fallback_p50),
         str(shmem_p95), str(fallback_p95),
-        str(shmem_p99), str(fallback_p99), p99_speedup,
-        str(shmem_mean), str(fallback_mean), mean_speedup,
+        str(shmem_p99), str(fallback_p99),
+        str(shmem_mean), str(fallback_mean),
         str(shmem_min), str(fallback_min),
         str(shmem_max), str(fallback_max),
         str(shmem_std), str(fallback_std),
@@ -271,13 +257,13 @@ def merge_and_print_csv_results(*args, **kwargs):
         print(f'Error writing merged CSV to {csv_file}: {err}')
 
     # Output formatted comparison table
-    shm_col = "SHMEM (Zero-Copy)" if expect_shmem else "SHMEM (Disabled)"
+    shm_col = "SHMEM (Shared Alloc)" if expect_shmem else "SHMEM (Disabled)"
     fb_col = "Fallback (CPU / Wire)" if expect_fallback else "Fallback (Disabled)"
 
     print('\n' + '=' * 105)
-    print(f' ZERO-COPY SHMEM vs CPU FALLBACK BENCHMARK SUMMARY  [{resolution} @ {target_hz} Hz]')
+    print(f' SHMEM (DESCRIPTOR) & CPU FALLBACK BENCHMARK SUMMARY  [{resolution} @ {target_hz} Hz]')
     print('=' * 105)
-    print(f" {'Metric':<28} | {shm_col:<22} | {fb_col:<22} | {'Speedup / Ratio'}")
+    print(f" {'Metric':<28} | {shm_col:<22} | {fb_col:<22} | {'Notes'}")
     print('-' * 105)
     print(f" {'Actual Publishing Rate':<28} | {str(actual_pub_fps) + ' FPS':<22} | {str(actual_pub_fps) + ' FPS':<22} | Target: {target_hz} Hz")
     shm_recv_str = f'{shmem_recv_fps} FPS' if shmem_recv_fps != 'N/A' else 'N/A'
@@ -292,16 +278,16 @@ def merge_and_print_csv_results(*args, **kwargs):
     print(" [1] Callback-Entry Latency (Pub-to-Callback Entry):")
     shm_p50_str = f'{shmem_p50} ms' if shmem_p50 != 'N/A' else 'N/A'
     fb_p50_str = f'{fallback_p50} ms' if fallback_p50 != 'N/A' else 'N/A'
-    print(f" {'  P50 Latency (Median)':<28} | {shm_p50_str:<22} | {fb_p50_str:<22} | {p50_speedup}")
+    print(f" {'  P50 Latency (Median)':<28} | {shm_p50_str:<22} | {fb_p50_str:<22} |")
     shm_p95_str = f'{shmem_p95} ms' if shmem_p95 != 'N/A' else 'N/A'
     fb_p95_str = f'{fallback_p95} ms' if fallback_p95 != 'N/A' else 'N/A'
     print(f" {'  P95 Latency':<28} | {shm_p95_str:<22} | {fb_p95_str:<22} |")
     shm_p99_str = f'{shmem_p99} ms' if shmem_p99 != 'N/A' else 'N/A'
     fb_p99_str = f'{fallback_p99} ms' if fallback_p99 != 'N/A' else 'N/A'
-    print(f" {'  P99 Latency (Tail)':<28} | {shm_p99_str:<22} | {fb_p99_str:<22} | {p99_speedup}")
+    print(f" {'  P99 Latency (Tail)':<28} | {shm_p99_str:<22} | {fb_p99_str:<22} |")
     shm_mean_str = f'{shmem_mean} ms' if shmem_mean != 'N/A' else 'N/A'
     fb_mean_str = f'{fallback_mean} ms' if fallback_mean != 'N/A' else 'N/A'
-    print(f" {'  Mean Latency':<28} | {shm_mean_str:<22} | {fb_mean_str:<22} | {mean_speedup}")
+    print(f" {'  Mean Latency':<28} | {shm_mean_str:<22} | {fb_mean_str:<22} |")
     shm_min_str = f'{shmem_min} ms' if shmem_min != 'N/A' else 'N/A'
     fb_min_str = f'{fallback_min} ms' if fallback_min != 'N/A' else 'N/A'
     print(f" {'  Min Latency':<28} | {shm_min_str:<22} | {fb_min_str:<22} |")

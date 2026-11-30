@@ -137,6 +137,55 @@ void ShmemImagePublisherNode::publish_timer_callback()
     fill_test_pattern(msg.data.data(), payload_size, seq);
   }
 
+  const bool intra_process =
+    (!use_shm_ && get_node_options().use_intra_process_comms());
+
+  if (intra_process) {
+    // True zero-copy intra-process handoff via unique_ptr (bypasses RMW & SHMEM)
+    const auto steady_now = std::chrono::steady_clock::now();
+    const int64_t steady_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      steady_now.time_since_epoch()).count();
+
+    if (seq == static_cast<std::size_t>(warmup_messages_ + 1)) {
+      benchmark_start_time_ = steady_now;
+      proc_monitor_.start(std::chrono::milliseconds(200), false);
+    }
+    if (seq > static_cast<std::size_t>(warmup_messages_)) {
+      benchmark_end_time_ = steady_now;
+    }
+
+    auto msg_ptr = std::make_unique<sensor_msgs::msg::Image>(std::move(msg));
+    msg_ptr->header.stamp.sec = static_cast<int32_t>(steady_ns / 1000000000LL);
+    msg_ptr->header.stamp.nanosec = static_cast<uint32_t>(steady_ns % 1000000000LL);
+    const std::string backend_type = msg_ptr->data.get_backend_type();
+
+    publisher_->publish(std::move(msg_ptr));
+    sequence_ = seq;
+
+    std_msgs::msg::UInt32 count_msg;
+    count_msg.data = static_cast<std::uint32_t>(sequence_);
+    count_publisher_->publish(count_msg);
+
+    const bool is_warmup = (warmup_messages_ > 0 && static_cast<int>(sequence_) <= warmup_messages_);
+    if (is_warmup) {
+      RCLCPP_INFO_THROTTLE(
+        get_logger(), *get_clock(), 1000,
+        "Published msg #%zu [WARM-UP %zu/%d] (%zux%zu, %zu B, backend: %s)",
+        sequence_, sequence_, warmup_messages_,
+        static_cast<std::size_t>(image_width_), static_cast<std::size_t>(image_height_),
+        payload_size, backend_type.c_str());
+    } else {
+      const std::size_t bench_idx = (warmup_messages_ > 0) ? (sequence_ - warmup_messages_) : sequence_;
+      RCLCPP_INFO_THROTTLE(
+        get_logger(), *get_clock(), 1000,
+        "Published msg #%zu [BENCHMARK %zu/%d] (%zux%zu, %zu B, backend: %s)",
+        sequence_, bench_idx, max_messages_,
+        static_cast<std::size_t>(image_width_), static_cast<std::size_t>(image_height_),
+        payload_size, backend_type.c_str());
+    }
+    return;
+  }
+
   // Keep recent published messages alive in pool ring buffer
   message_history_.push_back(std::move(msg));
   if (static_cast<int>(message_history_.size()) > history_depth_) {

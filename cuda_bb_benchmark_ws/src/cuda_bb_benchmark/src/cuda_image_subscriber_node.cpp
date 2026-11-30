@@ -222,6 +222,7 @@ void CudaImageSubscriberNode::image_callback(sensor_msgs::msg::Image::ConstShare
   // Extract sequence number from frame_id (format: "frame_<seq>_<steady_ns>" or "cuda_frame_<seq>")
   std::size_t seq = received_count_;
   const auto first_underscore = msg->header.frame_id.find('_');
+  int64_t e2e_start_ns = pub_steady_ns;
   if (first_underscore != std::string::npos) {
     const auto second_underscore = msg->header.frame_id.find('_', first_underscore + 1);
     const auto seq_str = (second_underscore != std::string::npos) ?
@@ -231,6 +232,14 @@ void CudaImageSubscriberNode::image_callback(sensor_msgs::msg::Image::ConstShare
       seq = std::stoull(seq_str);
     } catch (...) {
       seq = received_count_;
+    }
+    if (second_underscore != std::string::npos) {
+      try {
+        const int64_t parsed_e2e = std::stoll(msg->header.frame_id.substr(second_underscore + 1));
+        if (parsed_e2e > 0) {
+          e2e_start_ns = parsed_e2e;
+        }
+      } catch (...) {}
     }
   }
 
@@ -485,6 +494,8 @@ void CudaImageSubscriberNode::image_callback(sensor_msgs::msg::Image::ConstShare
     static_cast<double>(cb_entry_steady_ns - pub_steady_ns) / 1000000.0 : 0.0;
   const double buf_ready_latency_ms = (buf_ready_steady_ns >= pub_steady_ns) ?
     static_cast<double>(buf_ready_steady_ns - pub_steady_ns) / 1000000.0 : 0.0;
+  const double e2e_buf_ready_latency_ms = (buf_ready_steady_ns >= e2e_start_ns) ?
+    static_cast<double>(buf_ready_steady_ns - e2e_start_ns) / 1000000.0 : buf_ready_latency_ms;
 
   const bool is_warmup = (warmup_messages_ > 0 && static_cast<int>(seq) <= warmup_messages_);
 
@@ -508,17 +519,21 @@ void CudaImageSubscriberNode::image_callback(sensor_msgs::msg::Image::ConstShare
 
     // Callback-entry latency is independent of GPU operation and backend-validation failures
     callback_latencies_ms_.push_back(cb_latency_ms);
+    raw_seqs_.push_back(seq);
     if (backend_valid && gpu_op_ok) {
       buffer_ready_latencies_ms_.push_back(buf_ready_latency_ms);
+      e2e_buffer_ready_latencies_ms_.push_back(e2e_buf_ready_latency_ms);
       latencies_ms_.push_back(buf_ready_latency_ms);
       device_op_latencies_ms_.push_back(device_op_time_ms);
       raw_gpu_ready_ms_.push_back(buf_ready_latency_ms);
+      raw_e2e_gpu_ready_ms_.push_back(e2e_buf_ready_latency_ms);
       raw_device_op_ms_.push_back(device_op_time_ms);
     } else {
       if (!gpu_op_ok) {
         ++failed_gpu_ops_count_;
       }
       raw_gpu_ready_ms_.push_back(-1.0);
+      raw_e2e_gpu_ready_ms_.push_back(-1.0);
       raw_device_op_ms_.push_back(-1.0);
     }
     if (verify_content_ && !content_valid) {
@@ -654,6 +669,7 @@ void CudaImageSubscriberNode::write_summary_report(
 
   const auto cb_stats = calc_stats(callback_latencies_ms_);
   const auto br_stats = calc_stats(buffer_ready_latencies_ms_);
+  const auto e2e_br_stats = calc_stats(e2e_buffer_ready_latencies_ms_);
   const auto op_stats = calc_stats(device_op_latencies_ms_);
 
   const std::size_t measured_frames = callback_latencies_ms_.size();
@@ -698,11 +714,16 @@ void CudaImageSubscriberNode::write_summary_report(
   RCLCPP_INFO(get_logger(), "     Mean: %.3f | Min: %.3f | Max: %.3f | StdDev: %.3f",
     cb_stats.mean_ms, cb_stats.min_ms, cb_stats.max_ms, cb_stats.std_dev_ms);
   RCLCPP_INFO(get_logger(), "     Outliers (> 3-sigma): %zu frame(s)", cb_stats.outliers_count);
-  RCLCPP_INFO(get_logger(), "   [2] GPU-Ready Latency (Pub-to-Data Fully Available on Subscriber GPU):");
+  RCLCPP_INFO(get_logger(), "   [2] Publish-to-Ready Latency (Metric A: publish() -> Subscriber Ready):");
   RCLCPP_INFO(get_logger(), "     P50:  %.3f | P95: %.3f | P99: %.3f", br_stats.p50_ms, br_stats.p95_ms, br_stats.p99_ms);
   RCLCPP_INFO(get_logger(), "     Mean: %.3f | Min: %.3f | Max: %.3f | StdDev: %.3f",
     br_stats.mean_ms, br_stats.min_ms, br_stats.max_ms, br_stats.std_dev_ms);
   RCLCPP_INFO(get_logger(), "     Outliers (> 3-sigma): %zu frame(s)", br_stats.outliers_count);
+  RCLCPP_INFO(get_logger(), "   [2b] End-to-End GPU-Ready Latency (Metric B: Pre-D2H -> Subscriber Ready):");
+  RCLCPP_INFO(get_logger(), "     P50:  %.3f | P95: %.3f | P99: %.3f", e2e_br_stats.p50_ms, e2e_br_stats.p95_ms, e2e_br_stats.p99_ms);
+  RCLCPP_INFO(get_logger(), "     Mean: %.3f | Min: %.3f | Max: %.3f | StdDev: %.3f",
+    e2e_br_stats.mean_ms, e2e_br_stats.min_ms, e2e_br_stats.max_ms, e2e_br_stats.std_dev_ms);
+  RCLCPP_INFO(get_logger(), "     Outliers (> 3-sigma): %zu frame(s)", e2e_br_stats.outliers_count);
   const char * op_name = (backend == "cuda") ?
     "CUDA Import & Stream Sync Overhead" : "CPU->GPU H2D cudaMemcpyAsync & Stream Sync Overhead";
   RCLCPP_INFO(get_logger(), "   [3] Device Operation [%s]:", op_name);
@@ -768,6 +789,7 @@ void CudaImageSubscriberNode::write_summary_report(
             << "failed_gpu_ops_count,failed_content_verify_count,"
             << "cb_mean_latency_ms,cb_min_latency_ms,cb_p50_latency_ms,cb_p95_latency_ms,cb_p99_latency_ms,cb_max_latency_ms,cb_std_dev_ms,cb_outliers_3sigma_count,"
             << "br_mean_latency_ms,br_min_latency_ms,br_p50_latency_ms,br_p95_latency_ms,br_p99_latency_ms,br_max_latency_ms,br_std_dev_ms,br_outliers_3sigma_count,"
+            << "e2e_br_mean_latency_ms,e2e_br_min_latency_ms,e2e_br_p50_latency_ms,e2e_br_p95_latency_ms,e2e_br_p99_latency_ms,e2e_br_max_latency_ms,e2e_br_std_dev_ms,e2e_br_outliers_3sigma_count,"
             << "device_op_mean_ms,device_op_p50_ms,device_op_p95_ms,device_op_p99_ms,device_op_std_dev_ms,"
             << "pub_cpu_mean_pct,pub_cpu_peak_pct,sub_cpu_mean_pct,sub_cpu_peak_pct,"
             << "pub_pss_mean_mb,pub_pss_peak_mb,sub_pss_mean_mb,sub_pss_peak_mb,"
@@ -801,6 +823,14 @@ void CudaImageSubscriberNode::write_summary_report(
           << std::fixed << std::setprecision(3) << br_stats.max_ms << ","
           << std::fixed << std::setprecision(3) << br_stats.std_dev_ms << ","
           << br_stats.outliers_count << ","
+          << std::fixed << std::setprecision(3) << e2e_br_stats.mean_ms << ","
+          << std::fixed << std::setprecision(3) << e2e_br_stats.min_ms << ","
+          << std::fixed << std::setprecision(3) << e2e_br_stats.p50_ms << ","
+          << std::fixed << std::setprecision(3) << e2e_br_stats.p95_ms << ","
+          << std::fixed << std::setprecision(3) << e2e_br_stats.p99_ms << ","
+          << std::fixed << std::setprecision(3) << e2e_br_stats.max_ms << ","
+          << std::fixed << std::setprecision(3) << e2e_br_stats.std_dev_ms << ","
+          << e2e_br_stats.outliers_count << ","
           << std::fixed << std::setprecision(3) << op_stats.mean_ms << ","
           << std::fixed << std::setprecision(3) << op_stats.p50_ms << ","
           << std::fixed << std::setprecision(3) << op_stats.p95_ms << ","
@@ -859,18 +889,24 @@ void CudaImageSubscriberNode::write_summary_report(
   if (!latency_csv_path_.empty()) {
     std::ofstream csv(latency_csv_path_);
     if (csv.is_open()) {
-      csv << "frame,size_bytes,backend,callback_latency_ms,device_op_ms,gpu_ready_latency_ms,gpu_op_ok\n";
+      const std::string ready_col = use_cuda_ ? "gpu_ready_latency_ms" : "host_ready_latency_ms";
+      const std::string e2e_ready_col = use_cuda_ ? "e2e_gpu_ready_latency_ms" : "e2e_host_ready_latency_ms";
+      csv << "frame,seq,size_bytes,backend,callback_latency_ms,device_op_ms,"
+          << ready_col << "," << e2e_ready_col << ",gpu_op_ok\n";
       for (std::size_t i = 0; i < callback_latencies_ms_.size(); ++i) {
+        const std::size_t frame_seq = (i < raw_seqs_.size()) ? raw_seqs_[i] : (i + 1);
         const double op_ms = (i < raw_device_op_ms_.size()) ? raw_device_op_ms_[i] : -1.0;
         const double br_ms = (i < raw_gpu_ready_ms_.size()) ? raw_gpu_ready_ms_[i] : -1.0;
+        const double e2e_br_ms = (i < raw_e2e_gpu_ready_ms_.size()) ? raw_e2e_gpu_ready_ms_[i] : -1.0;
         const bool ok = (op_ms >= 0.0 && br_ms >= 0.0);
-        csv << (i + 1) << "," << size_bytes << "," << backend << ","
+        csv << (i + 1) << "," << frame_seq << "," << size_bytes << "," << backend << ","
             << std::fixed << std::setprecision(3) << callback_latencies_ms_[i] << ",";
         if (ok) {
           csv << std::fixed << std::setprecision(3) << op_ms << ","
-              << std::fixed << std::setprecision(3) << br_ms << ",1\n";
+              << std::fixed << std::setprecision(3) << br_ms << ","
+              << std::fixed << std::setprecision(3) << e2e_br_ms << ",1\n";
         } else {
-          csv << "N/A,N/A,0\n";
+          csv << "N/A,N/A,N/A,0\n";
         }
       }
     }

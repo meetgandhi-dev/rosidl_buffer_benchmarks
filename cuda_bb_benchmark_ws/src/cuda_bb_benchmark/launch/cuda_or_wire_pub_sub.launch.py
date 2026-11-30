@@ -92,6 +92,13 @@ def print_csv_results(*args, **kwargs):
                     print(f" {'  Max Latency':<26} | {r.get('br_max_latency_ms','')} ms")
                     print(f" {'  Std Dev (Jitter)':<26} | {r.get('br_std_dev_ms','')} ms")
                     print(f" {'  Outliers (> 3-sigma)':<26} | {r.get('br_outliers_3sigma_count','')} frames")
+                    if 'e2e_br_mean_latency_ms' in r:
+                        print('-' * 105)
+                        print(" [2b] End-to-End GPU-Ready Latency (Metric B: Pre-D2H -> Subscriber GPU-Ready):")
+                        print(f" {'  P50 / P95 / P99':<26} | {r.get('e2e_br_p50_latency_ms','')} / {r.get('e2e_br_p95_latency_ms','')} / {r.get('e2e_br_p99_latency_ms','')} ms")
+                        print(f" {'  Mean [Min, Max]':<26} | {r.get('e2e_br_mean_latency_ms','')} [{r.get('e2e_br_min_latency_ms','')}, {r.get('e2e_br_max_latency_ms','')}] ms")
+                        print(f" {'  Std Dev (Jitter)':<26} | {r.get('e2e_br_std_dev_ms','')} ms")
+                        print(f" {'  Outliers (> 3-sigma)':<26} | {r.get('e2e_br_outliers_3sigma_count','')} frames")
                     device_op = r.get('device_op_mean_ms', '')
                     if device_op:
                         print(f" {'  Device Op (H2D / Imp-Sync)':<26} | {device_op} ms")
@@ -187,7 +194,7 @@ def generate_launch_description():
         description='Publishing rate in Hz')
     mode_arg = DeclareLaunchArgument(
         'mode', default_value='cuda',
-        description="Transport mode: 'cuda' (CUDA IPC zero-copy) or 'wire' (standard DDS CPU copy)")
+        description="Transport mode: 'cuda' (CUDA IPC shared GPU alloc) or 'wire' (CPU-staged GPU->CPU->RMW->CPU->GPU)")
     max_msgs_arg = DeclareLaunchArgument(
         'max_msgs', default_value='1000',
         description='Maximum messages to publish/receive (default: 1000; set 0 for continuous)')

@@ -79,10 +79,13 @@ private:
   std::string summary_csv_path_{""};
   std::vector<double> latencies_ms_;  // Retained for backward compat (stores valid GPU-ready latencies)
   std::vector<double> callback_latencies_ms_;
-  std::vector<double> buffer_ready_latencies_ms_;  // Stores valid GPU-ready latencies
+  std::vector<double> buffer_ready_latencies_ms_;  // Publish-to-GPU-Ready latencies (Metric A)
+  std::vector<double> e2e_buffer_ready_latencies_ms_;  // End-to-End GPU-Ready latencies (Metric B)
   std::vector<double> device_op_latencies_ms_;     // Valid H2D copy time (CPU) or import+sync time (CUDA)
-  std::vector<double> raw_gpu_ready_ms_;           // Per-frame GPU-ready latency (-1.0 if GPU op failed)
+  std::vector<double> raw_gpu_ready_ms_;           // Per-frame Metric A latency (-1.0 if GPU op failed)
+  std::vector<double> raw_e2e_gpu_ready_ms_;       // Per-frame Metric B latency (-1.0 if GPU op failed)
   std::vector<double> raw_device_op_ms_;           // Per-frame device op time (-1.0 if GPU op failed)
+  std::vector<std::size_t> raw_seqs_;              // Publisher sequence number per measured frame
 
   // Reusable destination GPU buffer for CPU-backed transport (allocated once, never per frame)
   void * gpu_dest_buffer_{nullptr};

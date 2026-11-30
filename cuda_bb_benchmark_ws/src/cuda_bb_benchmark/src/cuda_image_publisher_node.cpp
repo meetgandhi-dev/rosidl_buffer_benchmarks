@@ -235,26 +235,39 @@ void CudaImagePublisherNode::publish_timer_callback()
           RCLCPP_ERROR(
             get_logger(), "cudaMemsetAsync failed on staging buffer msg #%zu: %s; skipping publish.",
             seq, cudaGetErrorString(err));
-        } else if (msg.data.data() == nullptr) {
-          cpu_pub_ok = false;
-          RCLCPP_ERROR(
-            get_logger(), "CPU output buffer pointer is null on msg #%zu; skipping publish.", seq);
         } else {
-          err = cudaMemcpyAsync(
-            msg.data.data(), gpu_src_buffer_, payload_size,
-            cudaMemcpyDeviceToHost, stream_);
+          err = cudaStreamSynchronize(stream_);
           if (err != cudaSuccess) {
             cpu_pub_ok = false;
             RCLCPP_ERROR(
-              get_logger(), "cudaMemcpyAsync(D2H) failed on msg #%zu: %s; skipping publish.",
+              get_logger(), "cudaStreamSynchronize failed after memset on msg #%zu: %s; skipping publish.",
               seq, cudaGetErrorString(err));
+          } else if (msg.data.data() == nullptr) {
+            cpu_pub_ok = false;
+            RCLCPP_ERROR(
+              get_logger(), "CPU output buffer pointer is null on msg #%zu; skipping publish.", seq);
           } else {
-            err = cudaStreamSynchronize(stream_);
+            // Capture End-to-End start timestamp immediately before D2H copy begins
+            const int64_t e2e_start_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now().time_since_epoch()).count();
+            err = cudaMemcpyAsync(
+              msg.data.data(), gpu_src_buffer_, payload_size,
+              cudaMemcpyDeviceToHost, stream_);
             if (err != cudaSuccess) {
               cpu_pub_ok = false;
               RCLCPP_ERROR(
-                get_logger(), "cudaStreamSynchronize failed after D2H copy on msg #%zu: %s; skipping publish.",
+                get_logger(), "cudaMemcpyAsync(D2H) failed on msg #%zu: %s; skipping publish.",
                 seq, cudaGetErrorString(err));
+            } else {
+              err = cudaStreamSynchronize(stream_);
+              if (err != cudaSuccess) {
+                cpu_pub_ok = false;
+                RCLCPP_ERROR(
+                  get_logger(), "cudaStreamSynchronize failed after D2H copy on msg #%zu: %s; skipping publish.",
+                  seq, cudaGetErrorString(err));
+              } else {
+                msg.header.frame_id = "frame_" + std::to_string(seq) + "_" + std::to_string(e2e_start_ns);
+              }
             }
           }
         }
@@ -265,6 +278,55 @@ void CudaImagePublisherNode::publish_timer_callback()
       ++failed_pub_ops_count_;
       return;
     }
+  }
+
+  const bool intra_process =
+    (!use_cuda_ && get_node_options().use_intra_process_comms());
+
+  if (intra_process) {
+    // True zero-copy intra-process handoff via unique_ptr (Pub GPU->CPU, Sub CPU->GPU)
+    const auto steady_now = std::chrono::steady_clock::now();
+    const int64_t steady_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      steady_now.time_since_epoch()).count();
+
+    if (seq == static_cast<std::size_t>(warmup_messages_ + 1)) {
+      benchmark_start_time_ = steady_now;
+      proc_monitor_.start(std::chrono::milliseconds(200), false);
+    }
+    if (seq > static_cast<std::size_t>(warmup_messages_)) {
+      benchmark_end_time_ = steady_now;
+    }
+
+    auto msg_ptr = std::make_unique<sensor_msgs::msg::Image>(std::move(msg));
+    msg_ptr->header.stamp.sec = static_cast<int32_t>(steady_ns / 1000000000LL);
+    msg_ptr->header.stamp.nanosec = static_cast<uint32_t>(steady_ns % 1000000000LL);
+    const std::string backend_type = msg_ptr->data.get_backend_type();
+
+    publisher_->publish(std::move(msg_ptr));
+    sequence_ = seq;
+
+    std_msgs::msg::UInt32 count_msg;
+    count_msg.data = static_cast<std::uint32_t>(sequence_);
+    count_publisher_->publish(count_msg);
+
+    const bool is_warmup = (warmup_messages_ > 0 && static_cast<int>(sequence_) <= warmup_messages_);
+    if (is_warmup) {
+      RCLCPP_INFO_THROTTLE(
+        get_logger(), *get_clock(), 1000,
+        "Published msg #%zu [WARM-UP %zu/%d] (%zux%zu, %zu B, backend: %s)",
+        sequence_, sequence_, warmup_messages_,
+        static_cast<std::size_t>(image_width_), static_cast<std::size_t>(image_height_),
+        payload_size, backend_type.c_str());
+    } else {
+      const std::size_t bench_idx = (warmup_messages_ > 0) ? (sequence_ - warmup_messages_) : sequence_;
+      RCLCPP_INFO_THROTTLE(
+        get_logger(), *get_clock(), 1000,
+        "Published msg #%zu [BENCHMARK %zu/%d] (%zux%zu, %zu B, backend: %s)",
+        sequence_, bench_idx, max_messages_,
+        static_cast<std::size_t>(image_width_), static_cast<std::size_t>(image_height_),
+        payload_size, backend_type.c_str());
+    }
+    return;
   }
 
   // Keep recent published messages alive in pool ring buffer
