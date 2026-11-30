@@ -30,6 +30,7 @@
 #include "std_msgs/msg/bool.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "std_msgs/msg/u_int32.hpp"
+#include "shmem_bb_benchmark/sequence_tracker.hpp"
 #include "shmem_bb_benchmark/system_monitor.hpp"
 
 namespace shmem_bb_benchmark
@@ -76,6 +77,7 @@ private:
   std::vector<double> data_ready_latencies_ms_; // Valid backend data-ready latencies (for stats)
   std::vector<double> raw_data_ready_ms_;       // Per-frame data-ready latency (-1.0 if access failed)
   std::vector<std::size_t> raw_seqs_;           // Publisher sequence number per measured frame
+  std::vector<bool> raw_content_valid_;         // Content verification pass flag per measured frame
 
   std::size_t received_count_{0};
   bool all_valid_{true};
@@ -87,7 +89,8 @@ private:
   std::size_t failed_data_access_count_{0};
   std::size_t failed_content_verify_count_{0};
 
-  // Frame and sequence tracking for drop detection
+  // Frame and sequence tracking for drop, duplicate, and out-of-range detection
+  SequenceTracker seq_tracker_{10, 0};
   std::size_t last_seq_{0};
   std::size_t first_bench_seq_{0};
   std::size_t last_bench_seq_{0};

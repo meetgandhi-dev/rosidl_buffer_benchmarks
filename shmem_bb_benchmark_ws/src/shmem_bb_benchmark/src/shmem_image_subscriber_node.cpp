@@ -48,6 +48,9 @@ ShmemImageSubscriberNode::ShmemImageSubscriberNode(const rclcpp::NodeOptions & o
   publish_diagnostics_ = declare_parameter<bool>("publish_diagnostics", true);
   max_messages_ = declare_parameter<int>("max_messages", 0);
   warmup_messages_ = declare_parameter<int>("warmup_messages", 10);
+  seq_tracker_ = SequenceTracker(
+    static_cast<std::size_t>(std::max(0, warmup_messages_)),
+    static_cast<std::size_t>(std::max(0, max_messages_)));
   auto_exit_ = declare_parameter<bool>("auto_exit", false);
   target_hz_ = declare_parameter<double>("target_hz", 0.0);
   latency_csv_path_ = declare_parameter<std::string>("latency_csv_path", "");
@@ -299,40 +302,48 @@ void ShmemImageSubscriberNode::image_callback(sensor_msgs::msg::Image::ConstShar
       static_cast<std::size_t>(msg->height), payload_size, backend.c_str(),
       latency_ms, data_ready_latency_ms, (backend_valid && data_access_ok && content_valid) ? "YES" : "NO");
   } else {
-    if (latencies_ms_.empty()) {
-      first_bench_seq_ = seq;
-      sub_first_recv_time_ = steady_now;
-      pub_first_stamp_ns_ = pub_steady_ns;
-      sys_monitor_.start(std::chrono::milliseconds(200), false);
-    }
-    last_bench_seq_ = seq;
-    sub_last_recv_time_ = steady_now;
-    pub_last_stamp_ns_ = pub_steady_ns;
-
-    // Callback-entry latency is independent of data-access and backend-validation failures
-    latencies_ms_.push_back(latency_ms);
-    raw_seqs_.push_back(seq);
-    if (backend_valid && data_access_ok) {
-      data_ready_latencies_ms_.push_back(data_ready_latency_ms);
-      raw_data_ready_ms_.push_back(data_ready_latency_ms);
+    if (!seq_tracker_.record(seq)) {
+      RCLCPP_WARN(
+        get_logger(),
+        "Ignoring duplicate or out-of-range measured frame seq #%zu (duplicates=%zu, out_of_range=%zu)",
+        seq, seq_tracker_.duplicate_count(), seq_tracker_.out_of_range_count());
     } else {
-      if (!data_access_ok) {
-        ++failed_data_access_count_;
+      if (latencies_ms_.empty()) {
+        first_bench_seq_ = seq;
+        sub_first_recv_time_ = steady_now;
+        pub_first_stamp_ns_ = pub_steady_ns;
+        sys_monitor_.start(std::chrono::milliseconds(200), false);
       }
-      raw_data_ready_ms_.push_back(-1.0);
-    }
-    if (verify_content_ && !content_valid) {
-      ++failed_content_verify_count_;
-    }
+      last_bench_seq_ = seq;
+      sub_last_recv_time_ = steady_now;
+      pub_last_stamp_ns_ = pub_steady_ns;
 
-    const std::size_t bench_idx = latencies_ms_.size();
+      // Callback-entry latency is recorded for every unique in-range measured frame
+      latencies_ms_.push_back(latency_ms);
+      raw_seqs_.push_back(seq);
+      raw_content_valid_.push_back(content_valid);
+      if (backend_valid && data_access_ok) {
+        data_ready_latencies_ms_.push_back(data_ready_latency_ms);
+        raw_data_ready_ms_.push_back(data_ready_latency_ms);
+      } else {
+        if (!data_access_ok) {
+          ++failed_data_access_count_;
+        }
+        raw_data_ready_ms_.push_back(-1.0);
+      }
+      if (verify_content_ && !content_valid) {
+        ++failed_content_verify_count_;
+      }
 
-    RCLCPP_INFO_THROTTLE(
-      get_logger(), *get_clock(), 1000,
-      "Received msg #%zu [BENCHMARK %zu/%d] (%zux%zu, %zu B, backend: '%s', cb_lat: %.3f ms, data_ready_lat: %.3f ms, valid: %s)",
-      seq, bench_idx, max_messages_, static_cast<std::size_t>(msg->width),
-      static_cast<std::size_t>(msg->height), payload_size, backend.c_str(),
-      latency_ms, data_ready_latency_ms, (backend_valid && data_access_ok && content_valid) ? "YES" : "NO");
+      const std::size_t bench_idx = latencies_ms_.size();
+
+      RCLCPP_INFO_THROTTLE(
+        get_logger(), *get_clock(), 1000,
+        "Received msg #%zu [BENCHMARK %zu/%d] (%zux%zu, %zu B, backend: '%s', cb_lat: %.3f ms, data_ready_lat: %.3f ms, valid: %s)",
+        seq, bench_idx, max_messages_, static_cast<std::size_t>(msg->width),
+        static_cast<std::size_t>(msg->height), payload_size, backend.c_str(),
+        latency_ms, data_ready_latency_ms, (backend_valid && data_access_ok && content_valid) ? "YES" : "NO");
+    }
   }
 
   if (publish_diagnostics_) {
@@ -460,14 +471,15 @@ void ShmemImageSubscriberNode::write_summary_report(
   const std::size_t size_bytes = (last_payload_size_ > 0) ?
     last_payload_size_ : (static_cast<std::size_t>(width) * height);
 
-  // Frame loss calculation
+  // Measured-window sequence & frame-loss summary (detects leading, interior, trailing, duplicate, out-of-range)
+  const auto seq_summary = seq_tracker_.summarize(pub_total_frames_);
   const std::size_t total_sent_in_window = (last_bench_seq_ >= first_bench_seq_) ?
     (last_bench_seq_ - first_bench_seq_ + 1) : measured_frames;
-  const std::size_t total_published = (pub_total_frames_ > 0) ? pub_total_frames_ : total_sent_in_window;
-  const std::size_t lost_frames = (total_published > measured_frames) ?
-    (total_published - measured_frames) : 0;
-  const double frame_loss_pct = (total_published > 0) ?
-    (100.0 * static_cast<double>(lost_frames) / static_cast<double>(total_published)) : 0.0;
+  const std::size_t total_published = seq_summary.expected_frames;
+  const std::size_t lost_frames = seq_summary.lost_frames;
+  const double frame_loss_pct = seq_summary.frame_loss_pct;
+  const std::size_t duplicate_frames = seq_summary.duplicate_frames;
+  const std::size_t out_of_range_frames = seq_summary.out_of_range_frames;
 
   // Actual Publishing FPS (prefer publisher report if available, else monotonic delta)
   const double pub_duration_s = (pub_last_stamp_ns_ > pub_first_stamp_ns_) ?
@@ -488,8 +500,8 @@ void ShmemImageSubscriberNode::write_summary_report(
   RCLCPP_INFO(get_logger(), "--------------------------------------------------------------------------");
   RCLCPP_INFO(get_logger(), " Throughput:  Target: %.1f Hz | Actual Pub: %.2f FPS | Actual Recv: %.2f FPS",
     target_hz_, actual_pub_hz, actual_recv_hz);
-  RCLCPP_INFO(get_logger(), " Frames:      Published: %zu | Received: %zu | Dropped: %zu (%.2f%% loss) | Warm-up: %d",
-    total_published, measured_frames, lost_frames, frame_loss_pct, warmup_messages_);
+  RCLCPP_INFO(get_logger(), " Frames:      Published: %zu | Received: %zu | Dropped: %zu (%.2f%% loss) | Dup: %zu | OutOfRange: %zu | Warm-up: %d",
+    total_published, measured_frames, lost_frames, frame_loss_pct, duplicate_frames, out_of_range_frames, warmup_messages_);
   RCLCPP_INFO(get_logger(), " Failures:    Data Access Failed: %zu | Content Verification Failed: %zu",
     failed_data_access_count_, failed_content_verify_count_);
   RCLCPP_INFO(get_logger(), " Latency (ms):");
@@ -548,7 +560,7 @@ void ShmemImageSubscriberNode::write_summary_report(
     if (csv.is_open()) {
       if (write_header) {
         csv << "backend,size_bytes,resolution,target_hz,actual_pub_fps,actual_recv_fps,"
-            << "total_published_frames,total_received_frames,dropped_frames,frame_loss_pct,"
+            << "total_published_frames,total_received_frames,dropped_frames,frame_loss_pct,duplicate_frames,out_of_range_frames,"
             << "failed_data_access_count,failed_content_verify_count,mean_latency_ms,"
             << "min_latency_ms,p50_latency_ms,p95_latency_ms,p99_latency_ms,max_latency_ms,"
             << "std_dev_ms,outliers_3sigma_count,"
@@ -567,6 +579,8 @@ void ShmemImageSubscriberNode::write_summary_report(
           << measured_frames << ","
           << lost_frames << ","
           << std::fixed << std::setprecision(2) << frame_loss_pct << ","
+          << duplicate_frames << ","
+          << out_of_range_frames << ","
           << failed_data_access_count_ << ","
           << failed_content_verify_count_ << ","
           << std::fixed << std::setprecision(3) << cb_stats.mean_ms << ","
@@ -619,18 +633,20 @@ void ShmemImageSubscriberNode::write_summary_report(
   if (!latency_csv_path_.empty()) {
     std::ofstream csv(latency_csv_path_);
     if (csv.is_open()) {
-      csv << "frame,seq,size_bytes,backend,callback_latency_ms,data_ready_latency_ms,data_access_ok\n";
+      csv << "frame,seq,size_bytes,backend,callback_latency_ms,data_ready_latency_ms,data_access_ok,content_valid\n";
       for (std::size_t i = 0; i < latencies_ms_.size(); ++i) {
         const std::size_t frame_seq = (i < raw_seqs_.size()) ? raw_seqs_[i] : (i + 1);
         const double dr_ms = (i < raw_data_ready_ms_.size()) ? raw_data_ready_ms_[i] : -1.0;
         const bool ok = (dr_ms >= 0.0);
+        const bool c_ok = (i < raw_content_valid_.size()) ? raw_content_valid_[i] : true;
         csv << (i + 1) << "," << frame_seq << "," << size_bytes << "," << backend << ","
             << std::fixed << std::setprecision(3) << latencies_ms_[i] << ",";
         if (ok) {
-          csv << std::fixed << std::setprecision(3) << dr_ms << ",1\n";
+          csv << std::fixed << std::setprecision(3) << dr_ms << ",1,";
         } else {
-          csv << "N/A,0\n";
+          csv << "N/A,0,";
         }
+        csv << (c_ok ? "1" : "0") << "\n";
       }
     }
   }

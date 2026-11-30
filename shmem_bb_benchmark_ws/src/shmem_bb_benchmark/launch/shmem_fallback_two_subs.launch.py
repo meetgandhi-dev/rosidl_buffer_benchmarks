@@ -130,6 +130,18 @@ def merge_and_print_csv_results(*args, **kwargs):
     shmem_loss_pct = shmem_data.get('frame_loss_pct', shmem_data.get('loss_pct', '0.0')) if shmem_data else 'N/A'
     fallback_loss_pct = fallback_data.get('frame_loss_pct', fallback_data.get('loss_pct', '0.0')) if fallback_data else 'N/A'
 
+    shmem_dups = shmem_data.get('duplicate_frames', '0') if shmem_data else 'N/A'
+    fallback_dups = fallback_data.get('duplicate_frames', '0') if fallback_data else 'N/A'
+
+    shmem_oor = shmem_data.get('out_of_range_frames', '0') if shmem_data else 'N/A'
+    fallback_oor = fallback_data.get('out_of_range_frames', '0') if fallback_data else 'N/A'
+
+    shmem_failed_access = shmem_data.get('failed_data_access_count', '0') if shmem_data else 'N/A'
+    fallback_failed_access = fallback_data.get('failed_data_access_count', '0') if fallback_data else 'N/A'
+
+    shmem_failed_verify = shmem_data.get('failed_content_verify_count', '0') if shmem_data else 'N/A'
+    fallback_failed_verify = fallback_data.get('failed_content_verify_count', '0') if fallback_data else 'N/A'
+
     shmem_p50 = shmem_data.get('p50_latency_ms', '0.0') if shmem_data else 'N/A'
     fallback_p50 = fallback_data.get('p50_latency_ms', '0.0') if fallback_data else 'N/A'
 
@@ -187,6 +199,10 @@ def merge_and_print_csv_results(*args, **kwargs):
         'shmem_received_frames', 'fallback_received_frames',
         'shmem_dropped_frames', 'fallback_dropped_frames',
         'shmem_loss_pct', 'fallback_loss_pct',
+        'shmem_duplicates', 'fallback_duplicates',
+        'shmem_out_of_range', 'fallback_out_of_range',
+        'shmem_failed_access', 'fallback_failed_access',
+        'shmem_failed_verify', 'fallback_failed_verify',
         'shmem_p50_ms', 'fallback_p50_ms',
         'shmem_p95_ms', 'fallback_p95_ms',
         'shmem_p99_ms', 'fallback_p99_ms',
@@ -215,6 +231,10 @@ def merge_and_print_csv_results(*args, **kwargs):
         str(shmem_frames), str(fallback_frames),
         str(shmem_lost), str(fallback_lost),
         str(shmem_loss_pct), str(fallback_loss_pct),
+        str(shmem_dups), str(fallback_dups),
+        str(shmem_oor), str(fallback_oor),
+        str(shmem_failed_access), str(fallback_failed_access),
+        str(shmem_failed_verify), str(fallback_failed_verify),
         str(shmem_p50), str(fallback_p50),
         str(shmem_p95), str(fallback_p95),
         str(shmem_p99), str(fallback_p99),
@@ -488,24 +508,41 @@ def generate_launch_description():
         actions=[publisher]
     )
 
+    exited_subs = set()
+
+    def make_sub_exit_handler(role):
+        def _on_exit(context):
+            exited_subs.add(role)
+            sub_mode_val = context.launch_configurations.get('sub_mode', 'both').strip().lower()
+            required = set()
+            if sub_mode_val in ['both', 'shmem', 'shm', 'all']:
+                required.add('shmem')
+            if sub_mode_val in ['both', 'cpu', 'fallback', 'wire', 'all']:
+                required.add('fallback')
+            event = getattr(context.locals, 'event', None)
+            rc = getattr(event, 'returncode', 0) if event is not None else 0
+            if rc != 0:
+                print(f'ERROR: {role} subscriber exited with non-zero code {rc}', file=sys.stderr)
+            if required.issubset(exited_subs):
+                return [EmitEvent(event=Shutdown(reason='All active subscribers finished benchmark targets'))]
+            print(f'[{role}] subscriber exited; waiting for remaining subscriber(s): {sorted(required - exited_subs)}')
+            return []
+        return _on_exit
+
     exit_shmem_handler = RegisterEventHandler(
         event_handler=OnProcessExit(
             target_action=subscriber_shared,
-            on_exit=[
-                EmitEvent(event=Shutdown(reason='Shared memory subscriber finished benchmark targets')),
-            ]
+            on_exit=[OpaqueFunction(function=make_sub_exit_handler('shmem'))],
         ),
         condition=IfCondition(PythonExpression([
-            "'", LaunchConfiguration('sub_mode'), "'.strip().lower() in ['shmem', 'shm']"
+            "'", LaunchConfiguration('sub_mode'), "'.strip().lower() in ['both', 'shmem', 'shm', 'all']"
         ]))
     )
 
     exit_fallback_handler = RegisterEventHandler(
         event_handler=OnProcessExit(
             target_action=subscriber_fallback,
-            on_exit=[
-                EmitEvent(event=Shutdown(reason='Subscriber finished benchmark targets')),
-            ]
+            on_exit=[OpaqueFunction(function=make_sub_exit_handler('fallback'))],
         ),
         condition=IfCondition(PythonExpression([
             "'", LaunchConfiguration('sub_mode'), "'.strip().lower() in ['both', 'cpu', 'fallback', 'wire', 'all']"
