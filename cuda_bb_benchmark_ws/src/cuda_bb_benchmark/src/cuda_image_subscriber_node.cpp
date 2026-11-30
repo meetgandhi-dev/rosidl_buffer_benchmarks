@@ -439,7 +439,7 @@ void CudaImageSubscriberNode::image_callback(sensor_msgs::msg::Image::ConstShare
               "No valid host pointer available for content verification on msg #%zu",
               received_count_);
           } else {
-            content_valid = verify_host_seq_pattern(host_ptr, payload_size, seq);
+            content_valid = verify_host_uniform(host_ptr, payload_size, seq);
             content_status = content_valid ? "PASS" : "FAIL";
           }
         } else {
@@ -479,7 +479,7 @@ void CudaImageSubscriberNode::image_callback(sensor_msgs::msg::Image::ConstShare
                   "cudaStreamSynchronize failed during verification on msg #%zu: %s",
                   received_count_, cudaGetErrorString(sync_err));
               } else {
-                content_valid = verify_host_seq_pattern(host_buffer.data(), payload_size, seq);
+                content_valid = verify_host_uniform(host_buffer.data(), payload_size, seq);
                 content_status = content_valid ? "PASS" : "FAIL";
               }
             }
