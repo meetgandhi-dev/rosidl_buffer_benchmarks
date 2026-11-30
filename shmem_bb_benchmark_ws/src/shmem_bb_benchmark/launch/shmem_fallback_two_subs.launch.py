@@ -508,31 +508,31 @@ def generate_launch_description():
         actions=[publisher]
     )
 
-    exited_subs = set()
+    exited_subs = {}
 
     def make_sub_exit_handler(role):
-        def _on_exit(context):
-            exited_subs.add(role)
+        def _on_exit(event, context):
+            rc = getattr(event, 'returncode', 0)
+            exited_subs[role] = rc
             sub_mode_val = context.launch_configurations.get('sub_mode', 'both').strip().lower()
             required = set()
             if sub_mode_val in ['both', 'shmem', 'shm', 'all']:
                 required.add('shmem')
             if sub_mode_val in ['both', 'cpu', 'fallback', 'wire', 'all']:
                 required.add('fallback')
-            event = getattr(context.locals, 'event', None)
-            rc = getattr(event, 'returncode', 0) if event is not None else 0
             if rc != 0:
                 print(f'ERROR: {role} subscriber exited with non-zero code {rc}', file=sys.stderr)
-            if required.issubset(exited_subs):
+                return [EmitEvent(event=Shutdown(reason=f'{role} subscriber failed with exit code {rc}'))]
+            if required.issubset(exited_subs.keys()):
                 return [EmitEvent(event=Shutdown(reason='All active subscribers finished benchmark targets'))]
-            print(f'[{role}] subscriber exited; waiting for remaining subscriber(s): {sorted(required - exited_subs)}')
+            print(f'[{role}] subscriber exited (rc={rc}); waiting for remaining subscriber(s): {sorted(required - set(exited_subs.keys()))}')
             return []
         return _on_exit
 
     exit_shmem_handler = RegisterEventHandler(
         event_handler=OnProcessExit(
             target_action=subscriber_shared,
-            on_exit=[OpaqueFunction(function=make_sub_exit_handler('shmem'))],
+            on_exit=make_sub_exit_handler('shmem'),
         ),
         condition=IfCondition(PythonExpression([
             "'", LaunchConfiguration('sub_mode'), "'.strip().lower() in ['both', 'shmem', 'shm', 'all']"
@@ -542,17 +542,24 @@ def generate_launch_description():
     exit_fallback_handler = RegisterEventHandler(
         event_handler=OnProcessExit(
             target_action=subscriber_fallback,
-            on_exit=[OpaqueFunction(function=make_sub_exit_handler('fallback'))],
+            on_exit=make_sub_exit_handler('fallback'),
         ),
         condition=IfCondition(PythonExpression([
             "'", LaunchConfiguration('sub_mode'), "'.strip().lower() in ['both', 'cpu', 'fallback', 'wire', 'all']"
         ]))
     )
 
+    def on_launch_shutdown(context):
+        merge_and_print_csv_results(context)
+        failed = {r: code for r, code in exited_subs.items() if code != 0}
+        if failed:
+            print(f'ERROR: Parallel benchmark failed due to subscriber exit code(s): {failed}', file=sys.stderr)
+            raise RuntimeError(f'Subscriber non-zero exit: {failed}')
+
     shutdown_event_handler = RegisterEventHandler(
         event_handler=OnShutdown(
             on_shutdown=[
-                OpaqueFunction(function=merge_and_print_csv_results)
+                OpaqueFunction(function=on_launch_shutdown)
             ]
         )
     )

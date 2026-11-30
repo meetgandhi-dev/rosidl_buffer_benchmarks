@@ -15,6 +15,7 @@
   <depend>std_msgs</depend>
   <depend>cuda_buffer_backend</depend>
 
+  <exec_depend>launch_ros</exec_depend>
   <exec_depend>rclpy</exec_depend>
 
   <export>
