@@ -32,6 +32,7 @@
 #include "std_msgs/msg/bool.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "std_msgs/msg/u_int32.hpp"
+#include "cuda_bb_benchmark/sequence_tracker.hpp"
 #include "cuda_bb_benchmark/system_monitor.hpp"
 
 namespace cuda_bb_benchmark
@@ -86,6 +87,7 @@ private:
   std::vector<double> raw_e2e_gpu_ready_ms_;       // Per-frame Metric B latency (-1.0 if GPU op failed)
   std::vector<double> raw_device_op_ms_;           // Per-frame device op time (-1.0 if GPU op failed)
   std::vector<std::size_t> raw_seqs_;              // Publisher sequence number per measured frame
+  std::vector<bool> raw_content_valid_;            // Content verification pass flag per measured frame
 
   // Reusable destination GPU buffer for CPU-backed transport (allocated once, never per frame)
   void * gpu_dest_buffer_{nullptr};
@@ -101,7 +103,8 @@ private:
   std::size_t failed_gpu_ops_count_{0};
   std::size_t failed_content_verify_count_{0};
 
-  // Frame and sequence tracking for drop detection
+  // Frame and sequence tracking for drop, duplicate, out-of-order, and out-of-range detection
+  SequenceTracker seq_tracker_{10, 0};
   std::size_t last_seq_{0};
   std::size_t first_bench_seq_{0};
   std::size_t last_bench_seq_{0};
@@ -116,6 +119,9 @@ private:
   // Telemetry from Publisher Report
   double pub_fps_{0.0};
   std::size_t pub_total_frames_{0};
+  std::size_t pub_failed_ops_count_{0};
+  std::size_t pub_successful_measured_{0};
+  std::size_t pub_final_seq_{0};
   bool pub_cpu_available_{false};
   double pub_cpu_mean_pct_{0.0};
   double pub_cpu_max_pct_{0.0};

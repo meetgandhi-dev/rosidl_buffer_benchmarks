@@ -47,6 +47,9 @@ CudaImageSubscriberNode::CudaImageSubscriberNode(const rclcpp::NodeOptions & opt
   publish_diagnostics_ = declare_parameter<bool>("publish_diagnostics", true);
   max_messages_ = declare_parameter<int>("max_messages", 0);
   warmup_messages_ = declare_parameter<int>("warmup_messages", 10);
+  seq_tracker_ = SequenceTracker(
+    static_cast<std::size_t>(std::max(0, warmup_messages_)),
+    static_cast<std::size_t>(std::max(0, max_messages_)));
   auto_exit_ = declare_parameter<bool>("auto_exit", false);
   target_hz_ = declare_parameter<double>("target_hz", 0.0);
   latency_csv_path_ = declare_parameter<std::string>("latency_csv_path", "");
@@ -153,6 +156,9 @@ void CudaImageSubscriberNode::pub_report_callback(std_msgs::msg::String::ConstSh
       try {
         if (key == "actual_pub_fps") pub_fps_ = std::stod(val);
         else if (key == "total_published") pub_total_frames_ = std::stoull(val);
+        else if (key == "failed_pub_ops") pub_failed_ops_count_ = std::stoull(val);
+        else if (key == "successful_measured_pub") pub_successful_measured_ = std::stoull(val);
+        else if (key == "final_measured_seq") pub_final_seq_ = std::stoull(val);
         else if (key == "pub_cpu_avail") pub_cpu_available_ = (std::stoi(val) != 0);
         else if (key == "pub_cpu_mean") pub_cpu_mean_pct_ = std::stod(val);
         else if (key == "pub_cpu_max") pub_cpu_max_pct_ = std::stod(val);
@@ -507,47 +513,55 @@ void CudaImageSubscriberNode::image_callback(sensor_msgs::msg::Image::ConstShare
       static_cast<std::size_t>(msg->height), payload_size, backend.c_str(),
       cb_latency_ms, buf_ready_latency_ms, device_op_time_ms, (backend_valid && gpu_op_ok && content_valid) ? "YES" : "NO");
   } else {
-    if (callback_latencies_ms_.empty()) {
-      first_bench_seq_ = seq;
-      sub_first_recv_time_ = cb_entry_time;
-      pub_first_stamp_ns_ = pub_steady_ns;
-      sys_monitor_.start(std::chrono::milliseconds(200), true);
-    }
-    last_bench_seq_ = seq;
-    sub_last_recv_time_ = cb_entry_time;
-    pub_last_stamp_ns_ = pub_steady_ns;
-
-    // Callback-entry latency is independent of GPU operation and backend-validation failures
-    callback_latencies_ms_.push_back(cb_latency_ms);
-    raw_seqs_.push_back(seq);
-    if (backend_valid && gpu_op_ok) {
-      buffer_ready_latencies_ms_.push_back(buf_ready_latency_ms);
-      e2e_buffer_ready_latencies_ms_.push_back(e2e_buf_ready_latency_ms);
-      latencies_ms_.push_back(buf_ready_latency_ms);
-      device_op_latencies_ms_.push_back(device_op_time_ms);
-      raw_gpu_ready_ms_.push_back(buf_ready_latency_ms);
-      raw_e2e_gpu_ready_ms_.push_back(e2e_buf_ready_latency_ms);
-      raw_device_op_ms_.push_back(device_op_time_ms);
+    if (!seq_tracker_.record(seq)) {
+      RCLCPP_WARN(
+        get_logger(),
+        "Ignoring duplicate or out-of-range measured frame seq #%zu (duplicates=%zu, out_of_range=%zu)",
+        seq, seq_tracker_.duplicate_count(), seq_tracker_.out_of_range_count());
     } else {
-      if (!gpu_op_ok) {
-        ++failed_gpu_ops_count_;
+      if (callback_latencies_ms_.empty()) {
+        first_bench_seq_ = seq;
+        sub_first_recv_time_ = cb_entry_time;
+        pub_first_stamp_ns_ = pub_steady_ns;
+        sys_monitor_.start(std::chrono::milliseconds(200), true);
       }
-      raw_gpu_ready_ms_.push_back(-1.0);
-      raw_e2e_gpu_ready_ms_.push_back(-1.0);
-      raw_device_op_ms_.push_back(-1.0);
-    }
-    if (verify_content_ && !content_valid) {
-      ++failed_content_verify_count_;
-    }
+      last_bench_seq_ = seq;
+      sub_last_recv_time_ = cb_entry_time;
+      pub_last_stamp_ns_ = pub_steady_ns;
 
-    const std::size_t bench_idx = callback_latencies_ms_.size();
+      // Callback-entry latency is recorded for every unique in-range measured frame
+      callback_latencies_ms_.push_back(cb_latency_ms);
+      raw_seqs_.push_back(seq);
+      raw_content_valid_.push_back(content_valid);
+      if (backend_valid && gpu_op_ok) {
+        buffer_ready_latencies_ms_.push_back(buf_ready_latency_ms);
+        e2e_buffer_ready_latencies_ms_.push_back(e2e_buf_ready_latency_ms);
+        latencies_ms_.push_back(buf_ready_latency_ms);
+        device_op_latencies_ms_.push_back(device_op_time_ms);
+        raw_gpu_ready_ms_.push_back(buf_ready_latency_ms);
+        raw_e2e_gpu_ready_ms_.push_back(e2e_buf_ready_latency_ms);
+        raw_device_op_ms_.push_back(device_op_time_ms);
+      } else {
+        if (!gpu_op_ok) {
+          ++failed_gpu_ops_count_;
+        }
+        raw_gpu_ready_ms_.push_back(-1.0);
+        raw_e2e_gpu_ready_ms_.push_back(-1.0);
+        raw_device_op_ms_.push_back(-1.0);
+      }
+      if (verify_content_ && !content_valid) {
+        ++failed_content_verify_count_;
+      }
 
-    RCLCPP_INFO_THROTTLE(
-      get_logger(), *get_clock(), 1000,
-      "Received msg #%zu [BENCHMARK %zu/%d] (%zux%zu, %zu B, backend: '%s', cb_lat: %.3f ms, gpu_ready_lat: %.3f ms, op_time: %.3f ms, valid: %s)",
-      seq, bench_idx, max_messages_, static_cast<std::size_t>(msg->width),
-      static_cast<std::size_t>(msg->height), payload_size, backend.c_str(),
-      cb_latency_ms, buf_ready_latency_ms, device_op_time_ms, (backend_valid && gpu_op_ok && content_valid) ? "YES" : "NO");
+      const std::size_t bench_idx = callback_latencies_ms_.size();
+
+      RCLCPP_INFO_THROTTLE(
+        get_logger(), *get_clock(), 1000,
+        "Received msg #%zu [BENCHMARK %zu/%d] (%zux%zu, %zu B, backend: '%s', cb_lat: %.3f ms, gpu_ready_lat: %.3f ms, op_time: %.3f ms, valid: %s)",
+        seq, bench_idx, max_messages_, static_cast<std::size_t>(msg->width),
+        static_cast<std::size_t>(msg->height), payload_size, backend.c_str(),
+        cb_latency_ms, buf_ready_latency_ms, device_op_time_ms, (backend_valid && gpu_op_ok && content_valid) ? "YES" : "NO");
+    }
   }
 
   if (publish_diagnostics_) {
@@ -676,14 +690,16 @@ void CudaImageSubscriberNode::write_summary_report(
   const std::size_t size_bytes = (last_payload_size_ > 0) ?
     last_payload_size_ : (static_cast<std::size_t>(width) * height);
 
-  // Frame loss calculation
+  // Measured-window sequence & frame-loss summary (detects leading, interior, trailing, dup, out-of-order, out-of-range)
+  const auto seq_summary = seq_tracker_.summarize(pub_total_frames_);
   const std::size_t total_sent_in_window = (last_bench_seq_ >= first_bench_seq_) ?
     (last_bench_seq_ - first_bench_seq_ + 1) : measured_frames;
-  const std::size_t total_published = (pub_total_frames_ > 0) ? pub_total_frames_ : total_sent_in_window;
-  const std::size_t lost_frames = (total_published > measured_frames) ?
-    (total_published - measured_frames) : 0;
-  const double frame_loss_pct = (total_published > 0) ?
-    (100.0 * static_cast<double>(lost_frames) / static_cast<double>(total_published)) : 0.0;
+  const std::size_t total_published = seq_summary.expected_frames;
+  const std::size_t lost_frames = seq_summary.lost_frames;
+  const double frame_loss_pct = seq_summary.frame_loss_pct;
+  const std::size_t duplicate_frames = seq_summary.duplicate_frames;
+  const std::size_t out_of_order_frames = seq_summary.out_of_order_frames;
+  const std::size_t out_of_range_frames = seq_summary.out_of_range_frames;
 
   // Actual Publishing FPS (prefer publisher report if available, else monotonic delta)
   const double pub_duration_s = (pub_last_stamp_ns_ > pub_first_stamp_ns_) ?
@@ -704,10 +720,10 @@ void CudaImageSubscriberNode::write_summary_report(
   RCLCPP_INFO(get_logger(), "--------------------------------------------------------------------------");
   RCLCPP_INFO(get_logger(), " Throughput:  Target: %.1f Hz | Actual Pub: %.2f FPS | Actual Recv: %.2f FPS",
     target_hz_, actual_pub_hz, actual_recv_hz);
-  RCLCPP_INFO(get_logger(), " Frames:      Published: %zu | Received: %zu | Dropped: %zu (%.2f%% loss) | Warm-up: %d",
-    total_published, measured_frames, lost_frames, frame_loss_pct, warmup_messages_);
-  RCLCPP_INFO(get_logger(), " Failures:    GPU Operation Failed: %zu | Content Verification Failed: %zu",
-    failed_gpu_ops_count_, failed_content_verify_count_);
+  RCLCPP_INFO(get_logger(), " Frames:      Published: %zu | Received: %zu | Dropped: %zu (%.2f%% loss) | Dup: %zu | OOO: %zu | OOR: %zu | Warm-up: %d",
+    total_published, measured_frames, lost_frames, frame_loss_pct, duplicate_frames, out_of_order_frames, out_of_range_frames, warmup_messages_);
+  RCLCPP_INFO(get_logger(), " Failures:    GPU Operation Failed: %zu | Content Verification Failed: %zu | Pub Ops Failed: %zu",
+    failed_gpu_ops_count_, failed_content_verify_count_, pub_failed_ops_count_);
   RCLCPP_INFO(get_logger(), " Latency (ms):");
   RCLCPP_INFO(get_logger(), "   [1] Callback Entry Latency (Pub-to-Callback Entry):");
   RCLCPP_INFO(get_logger(), "     P50:  %.3f | P95: %.3f | P99: %.3f", cb_stats.p50_ms, cb_stats.p95_ms, cb_stats.p99_ms);
@@ -786,6 +802,8 @@ void CudaImageSubscriberNode::write_summary_report(
       if (write_header) {
         csv << "backend,size_bytes,resolution,target_hz,actual_pub_fps,actual_recv_fps,"
             << "total_published_frames,total_received_frames,dropped_frames,frame_loss_pct,"
+            << "duplicate_frames,out_of_order_frames,out_of_range_frames,"
+            << "pub_failed_ops_count,pub_successful_measured,pub_final_seq,"
             << "failed_gpu_ops_count,failed_content_verify_count,"
             << "cb_mean_latency_ms,cb_min_latency_ms,cb_p50_latency_ms,cb_p95_latency_ms,cb_p99_latency_ms,cb_max_latency_ms,cb_std_dev_ms,cb_outliers_3sigma_count,"
             << "br_mean_latency_ms,br_min_latency_ms,br_p50_latency_ms,br_p95_latency_ms,br_p99_latency_ms,br_max_latency_ms,br_std_dev_ms,br_outliers_3sigma_count,"
@@ -805,6 +823,12 @@ void CudaImageSubscriberNode::write_summary_report(
           << measured_frames << ","
           << lost_frames << ","
           << std::fixed << std::setprecision(2) << frame_loss_pct << ","
+          << duplicate_frames << ","
+          << out_of_order_frames << ","
+          << out_of_range_frames << ","
+          << pub_failed_ops_count_ << ","
+          << pub_successful_measured_ << ","
+          << pub_final_seq_ << ","
           << failed_gpu_ops_count_ << ","
           << failed_content_verify_count_ << ","
           << std::fixed << std::setprecision(3) << cb_stats.mean_ms << ","
@@ -892,22 +916,24 @@ void CudaImageSubscriberNode::write_summary_report(
       const std::string ready_col = use_cuda_ ? "gpu_ready_latency_ms" : "host_ready_latency_ms";
       const std::string e2e_ready_col = use_cuda_ ? "e2e_gpu_ready_latency_ms" : "e2e_host_ready_latency_ms";
       csv << "frame,seq,size_bytes,backend,callback_latency_ms,device_op_ms,"
-          << ready_col << "," << e2e_ready_col << ",gpu_op_ok\n";
+          << ready_col << "," << e2e_ready_col << ",gpu_op_ok,content_valid\n";
       for (std::size_t i = 0; i < callback_latencies_ms_.size(); ++i) {
         const std::size_t frame_seq = (i < raw_seqs_.size()) ? raw_seqs_[i] : (i + 1);
         const double op_ms = (i < raw_device_op_ms_.size()) ? raw_device_op_ms_[i] : -1.0;
         const double br_ms = (i < raw_gpu_ready_ms_.size()) ? raw_gpu_ready_ms_[i] : -1.0;
         const double e2e_br_ms = (i < raw_e2e_gpu_ready_ms_.size()) ? raw_e2e_gpu_ready_ms_[i] : -1.0;
         const bool ok = (op_ms >= 0.0 && br_ms >= 0.0);
+        const bool c_ok = (i < raw_content_valid_.size()) ? raw_content_valid_[i] : true;
         csv << (i + 1) << "," << frame_seq << "," << size_bytes << "," << backend << ","
             << std::fixed << std::setprecision(3) << callback_latencies_ms_[i] << ",";
         if (ok) {
           csv << std::fixed << std::setprecision(3) << op_ms << ","
               << std::fixed << std::setprecision(3) << br_ms << ","
-              << std::fixed << std::setprecision(3) << e2e_br_ms << ",1\n";
+              << std::fixed << std::setprecision(3) << e2e_br_ms << ",1,";
         } else {
-          csv << "N/A,N/A,N/A,0\n";
+          csv << "N/A,N/A,N/A,0,";
         }
+        csv << (c_ok ? "1" : "0") << "\n";
       }
     }
   }

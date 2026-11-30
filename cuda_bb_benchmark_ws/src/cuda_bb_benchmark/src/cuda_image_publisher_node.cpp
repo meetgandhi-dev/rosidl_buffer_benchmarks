@@ -304,6 +304,10 @@ void CudaImagePublisherNode::publish_timer_callback()
 
     publisher_->publish(std::move(msg_ptr));
     sequence_ = seq;
+    if (warmup_messages_ <= 0 || static_cast<int>(sequence_) > warmup_messages_) {
+      ++successful_measured_pub_;
+      final_measured_seq_ = sequence_;
+    }
 
     std_msgs::msg::UInt32 count_msg;
     count_msg.data = static_cast<std::uint32_t>(sequence_);
@@ -355,6 +359,10 @@ void CudaImagePublisherNode::publish_timer_callback()
 
   publisher_->publish(pub_msg);
   sequence_ = seq;
+  if (warmup_messages_ <= 0 || static_cast<int>(sequence_) > warmup_messages_) {
+    ++successful_measured_pub_;
+    final_measured_seq_ = sequence_;
+  }
 
   std_msgs::msg::UInt32 count_msg;
   count_msg.data = static_cast<std::uint32_t>(sequence_);
@@ -415,6 +423,9 @@ void CudaImagePublisherNode::write_publisher_summary(double actual_fps, std::siz
     std::ostringstream ss;
     ss << "actual_pub_fps=" << actual_fps
        << ";total_published=" << total_sent
+       << ";failed_pub_ops=" << failed_pub_ops_count_
+       << ";successful_measured_pub=" << successful_measured_pub_
+       << ";final_measured_seq=" << final_measured_seq_
        << ";pub_cpu_avail=" << (sys_summary.cpu_available ? 1 : 0)
        << ";pub_cpu_mean=" << sys_summary.process_cpu_mean_pct
        << ";pub_cpu_max=" << sys_summary.process_cpu_max_pct
@@ -429,9 +440,12 @@ void CudaImagePublisherNode::write_publisher_summary(double actual_fps, std::siz
   if (!summary_csv_path_.empty()) {
     std::ofstream csv(summary_csv_path_);
     if (csv.is_open()) {
-      csv << "actual_pub_fps,total_published_frames,pub_cpu_mean_pct,pub_cpu_peak_pct,pub_pss_mean_mb,pub_pss_peak_mb\n"
+      csv << "actual_pub_fps,total_published_frames,failed_pub_ops_count,successful_measured_pub,final_measured_seq,pub_cpu_mean_pct,pub_cpu_peak_pct,pub_pss_mean_mb,pub_pss_peak_mb\n"
           << std::fixed << std::setprecision(2) << actual_fps << ","
-          << total_sent << ",";
+          << total_sent << ","
+          << failed_pub_ops_count_ << ","
+          << successful_measured_pub_ << ","
+          << final_measured_seq_ << ",";
       if (sys_summary.cpu_available) {
         csv << std::fixed << std::setprecision(1) << sys_summary.process_cpu_mean_pct << ","
             << std::fixed << std::setprecision(1) << sys_summary.process_cpu_max_pct << ",";

@@ -30,6 +30,7 @@ import csv
 import math
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -173,35 +174,125 @@ def calc_pooled_stats(samples):
     }
 
 
-def load_raw_latency_csv(path, value_col, ok_col):
-    """Load raw per-frame latency CSV and return (total_rows, valid_samples)."""
+def run_launch_with_timeout(cmd, timeout_s):
+    """Run ros2 launch in its own process group and kill the entire tree on timeout."""
+    proc = subprocess.Popen(cmd, start_new_session=True)
+    try:
+        rc = proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+        raise
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd)
+
+
+def load_raw_latency_csv(path, value_col, ok_col='gpu_op_ok'):
+    """Load raw per-frame latency CSV and return (total_rows, valid_samples, seqs, bad_gpu, bad_content)."""
     if not path or not os.path.exists(path):
-        return None, []
+        return None, [], [], 0, 0
     total_rows = 0
     valid_samples = []
+    seqs = []
+    bad_gpu = 0
+    bad_content = 0
     try:
         with open(path, 'r', newline='') as f:
             reader = csv.DictReader(f)
             for row in reader:
                 total_rows += 1
-                if row.get(ok_col, '').strip() == '1':
-                    val = parse_float(row.get(value_col))
-                    if val is not None:
-                        valid_samples.append(val)
+                seq_val = parse_int(row.get('seq'))
+                if seq_val is not None:
+                    seqs.append(seq_val)
+                if row.get('gpu_op_ok', '1').strip() != '1':
+                    bad_gpu += 1
+                if row.get('content_valid', '1').strip() != '1':
+                    bad_content += 1
+                if ok_col is not None and row.get(ok_col, '').strip() != '1':
+                    continue
+                val = parse_float(row.get(value_col))
+                if val is not None:
+                    valid_samples.append(val)
     except Exception:
-        return None, []
-    return total_rows, valid_samples
+        return None, [], [], 0, 0
+    return total_rows, valid_samples, seqs, bad_gpu, bad_content
 
 
-def append_raw_csv(src_path, dst_path, iteration):
-    """Append raw per-frame CSV rows to dst_path with an 'iteration' column."""
+def validate_iteration_subscriber(
+    role_label, recv_frames, expected_msgs, mean_ms,
+    dropped, dups, ooo, oor, failed_gpu, failed_verify,
+    raw_path, ready_col, e2e_col=None,
+    pub_failed_ops=None, pub_succ_measured=None, pub_final_seq=None,
+):
+    """Strictly validate one subscriber's iteration results and publisher telemetry."""
+    total_raw, samples, seqs, bad_gpu, bad_content = load_raw_latency_csv(
+        raw_path, ready_col, 'gpu_op_ok')
+    e2e_samples = []
+    if e2e_col:
+        _, e2e_samples, _, _, _ = load_raw_latency_csv(raw_path, e2e_col, 'gpu_op_ok')
+
+    if recv_frames is None or recv_frames != expected_msgs or mean_ms is None:
+        return (
+            f"{role_label} incomplete (received={recv_frames}, expected={expected_msgs})",
+            samples, e2e_samples,
+        )
+    if (dropped or 0) != 0 or (dups or 0) != 0 or (ooo or 0) != 0 or (oor or 0) != 0:
+        return (
+            f"{role_label} sequence error (dropped={dropped}, dup={dups}, ooo={ooo}, oor={oor})",
+            samples, e2e_samples,
+        )
+    if (failed_gpu or 0) != 0 or (failed_verify or 0) != 0 or bad_gpu != 0 or bad_content != 0:
+        return (
+            f"{role_label} validation failure (gpu={failed_gpu}/{bad_gpu}, content={failed_verify}/{bad_content})",
+            samples, e2e_samples,
+        )
+    if pub_failed_ops is not None and pub_failed_ops != 0:
+        return (
+            f"{role_label} publisher failure (failed_pub_ops={pub_failed_ops})",
+            samples, e2e_samples,
+        )
+    if pub_succ_measured is not None and pub_succ_measured != expected_msgs:
+        return (
+            f"{role_label} publisher measured count mismatch ({pub_succ_measured} != {expected_msgs})",
+            samples, e2e_samples,
+        )
+    if total_raw is None or total_raw != expected_msgs or len(samples) != expected_msgs:
+        return (
+            f"{role_label} raw sample count mismatch (raw={total_raw}, valid={len(samples)}, expected={expected_msgs})",
+            samples, e2e_samples,
+        )
+    if e2e_col and len(e2e_samples) != expected_msgs:
+        return (
+            f"{role_label} Metric B sample count mismatch (e2e={len(e2e_samples)}, expected={expected_msgs})",
+            samples, e2e_samples,
+        )
+    if len(seqs) != expected_msgs or len(set(seqs)) != expected_msgs or (max(seqs) - min(seqs) + 1) != expected_msgs:
+        return (
+            f"{role_label} raw sequence range invalid (unique={len(set(seqs))}, expected={expected_msgs})",
+            samples, e2e_samples,
+        )
+    if pub_final_seq is not None and pub_final_seq > 0 and max(seqs) != pub_final_seq:
+        return (
+            f"{role_label} final sequence mismatch (sub_max={max(seqs)}, pub_final={pub_final_seq})",
+            samples, e2e_samples,
+        )
+    return None, samples, e2e_samples
+
+
+def append_raw_csv(src_path, dst_path, iteration, iteration_status):
+    """Append raw per-frame CSV rows to dst_path with 'iteration' and 'iteration_status' columns."""
     if not src_path or not os.path.exists(src_path):
         return
     with open(src_path, 'r', newline='') as f:
         reader = csv.DictReader(f)
         if not reader.fieldnames:
             return
-        fieldnames = ['iteration'] + [c for c in reader.fieldnames if c != 'iteration']
+        fieldnames = ['iteration', 'iteration_status'] + [
+            c for c in reader.fieldnames if c not in ('iteration', 'iteration_status')
+        ]
         rows = list(reader)
     if not rows:
         return
@@ -213,6 +304,7 @@ def append_raw_csv(src_path, dst_path, iteration):
         for r in rows:
             out = dict(r)
             out['iteration'] = str(iteration)
+            out['iteration_status'] = iteration_status
             writer.writerow(out)
 
 
@@ -388,11 +480,14 @@ def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag):
         if fb_lat_path:
             cmd.append(f'fallback_latency_csv_path:={fb_lat_path}')
 
+        iter_status = 'FAILED: unknown'
+        iter_timeout = max(60.0, (max_msgs / max(0.1, rate)) * 3.0 + 30.0)
         try:
-            subprocess.run(cmd, check=True)
+            run_launch_with_timeout(cmd, iter_timeout)
 
             if not os.path.exists(tmp_path):
-                excluded_iterations.append((it, "summary CSV missing"))
+                iter_status = 'FAILED: summary CSV missing'
+                excluded_iterations.append((it, 'summary CSV missing'))
                 continue
 
             with open(tmp_path, 'r', newline='') as f:
@@ -401,7 +496,8 @@ def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag):
                 iter_rows = list(reader)
 
             if not iter_rows:
-                excluded_iterations.append((it, "summary CSV empty"))
+                iter_status = 'FAILED: summary CSV empty'
+                excluded_iterations.append((it, 'summary CSV empty'))
                 continue
 
             row = dict(iter_rows[-1])
@@ -413,72 +509,104 @@ def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag):
             iter_e2e_cu_samples = []
 
             if kind == 'single':
-                recv_frames = parse_int(row.get('total_received_frames'))
-                mean_ms = parse_float(row.get('br_mean_latency_ms'))
-                total_raw, samples = load_raw_latency_csv(
-                    single_lat_path, 'gpu_ready_latency_ms', 'gpu_op_ok')
-                _, iter_e2e_cu_samples = load_raw_latency_csv(
-                    single_lat_path, 'e2e_gpu_ready_latency_ms', 'gpu_op_ok')
-                if not recv_frames or recv_frames <= 0 or mean_ms is None:
-                    excl_reason = "subscriber incomplete (0 frames or missing metrics)"
-                elif total_raw is None or total_raw != recv_frames:
-                    excl_reason = f"raw sample count mismatch (raw={total_raw}, summary={recv_frames})"
-                elif not samples:
-                    excl_reason = "raw CSV has 0 valid GPU samples"
-                else:
+                role_label = 'CUDA subscriber' if expect_cu else 'CPU-Staged subscriber'
+                excl_reason, samples, iter_e2e_cu_samples = validate_iteration_subscriber(
+                    role_label=role_label,
+                    recv_frames=parse_int(row.get('total_received_frames')),
+                    expected_msgs=max_msgs,
+                    mean_ms=parse_float(row.get('br_mean_latency_ms')),
+                    dropped=parse_int(row.get('dropped_frames')),
+                    dups=parse_int(row.get('duplicate_frames')),
+                    ooo=parse_int(row.get('out_of_order_frames')),
+                    oor=parse_int(row.get('out_of_range_frames')),
+                    failed_gpu=parse_int(row.get('failed_gpu_ops_count')),
+                    failed_verify=parse_int(row.get('failed_content_verify_count')),
+                    raw_path=single_lat_path,
+                    ready_col='gpu_ready_latency_ms',
+                    e2e_col='e2e_gpu_ready_latency_ms',
+                    pub_failed_ops=parse_int(row.get('pub_failed_ops_count')),
+                    pub_succ_measured=parse_int(row.get('pub_successful_measured')),
+                    pub_final_seq=parse_int(row.get('pub_final_seq')),
+                )
+                if excl_reason is None:
                     if expect_cu:
                         iter_cu_samples = samples
                     else:
                         iter_fb_samples = samples
             else:
+                pub_failed_ops = parse_int(row.get('pub_failed_ops_count'))
+                pub_succ_measured = parse_int(row.get('pub_successful_measured'))
+                pub_final_seq = parse_int(row.get('pub_final_seq'))
                 if expect_cu:
-                    cu_frames = parse_int(row.get('cuda_received_frames'))
-                    cu_mean = parse_float(row.get('cuda_br_mean_ms'))
-                    total_raw, iter_cu_samples = load_raw_latency_csv(
-                        cu_lat_path, 'gpu_ready_latency_ms', 'gpu_op_ok')
-                    _, iter_e2e_cu_samples = load_raw_latency_csv(
-                        cu_lat_path, 'e2e_gpu_ready_latency_ms', 'gpu_op_ok')
-                    if not cu_frames or cu_frames <= 0 or cu_mean is None:
-                        excl_reason = "CUDA subscriber incomplete (0 frames or missing metrics)"
-                    elif total_raw is None or total_raw != cu_frames:
-                        excl_reason = f"CUDA raw sample count mismatch (raw={total_raw}, summary={cu_frames})"
-                    elif not iter_cu_samples:
-                        excl_reason = "CUDA raw CSV has 0 valid GPU samples"
+                    excl_reason, iter_cu_samples, iter_e2e_cu_samples = validate_iteration_subscriber(
+                        role_label='CUDA subscriber',
+                        recv_frames=parse_int(row.get('cuda_received_frames')),
+                        expected_msgs=max_msgs,
+                        mean_ms=parse_float(row.get('cuda_br_mean_ms')),
+                        dropped=parse_int(row.get('cuda_dropped_frames')),
+                        dups=parse_int(row.get('cuda_duplicates')),
+                        ooo=parse_int(row.get('cuda_out_of_order')),
+                        oor=parse_int(row.get('cuda_out_of_range')),
+                        failed_gpu=parse_int(row.get('cuda_failed_gpu_ops')),
+                        failed_verify=parse_int(row.get('cuda_failed_verify')),
+                        raw_path=cu_lat_path,
+                        ready_col='gpu_ready_latency_ms',
+                        e2e_col='e2e_gpu_ready_latency_ms',
+                        pub_failed_ops=pub_failed_ops,
+                        pub_succ_measured=pub_succ_measured,
+                        pub_final_seq=pub_final_seq,
+                    )
 
                 if excl_reason is None and expect_fb:
-                    fb_frames = parse_int(row.get('fallback_received_frames'))
-                    fb_mean = parse_float(row.get('fallback_mean_ms'))
-                    total_raw, iter_fb_samples = load_raw_latency_csv(
-                        fb_lat_path, 'host_ready_latency_ms', 'gpu_op_ok')
-                    if not fb_frames or fb_frames <= 0 or fb_mean is None:
-                        excl_reason = "CPU fallback subscriber incomplete (0 frames or missing metrics)"
-                    elif total_raw is None or total_raw != fb_frames:
-                        excl_reason = f"CPU fallback raw sample count mismatch (raw={total_raw}, summary={fb_frames})"
-                    elif not iter_fb_samples:
-                        excl_reason = "CPU fallback raw CSV has 0 valid host samples"
+                    excl_reason, iter_fb_samples, _ = validate_iteration_subscriber(
+                        role_label='CPU fallback subscriber',
+                        recv_frames=parse_int(row.get('fallback_received_frames')),
+                        expected_msgs=max_msgs,
+                        mean_ms=parse_float(row.get('fallback_mean_ms')),
+                        dropped=parse_int(row.get('fallback_dropped_frames')),
+                        dups=parse_int(row.get('fallback_duplicates')),
+                        ooo=parse_int(row.get('fallback_out_of_order')),
+                        oor=parse_int(row.get('fallback_out_of_range')),
+                        failed_gpu=parse_int(row.get('fallback_failed_gpu_ops')),
+                        failed_verify=parse_int(row.get('fallback_failed_verify')),
+                        raw_path=fb_lat_path,
+                        ready_col='host_ready_latency_ms',
+                        e2e_col=None,
+                        pub_failed_ops=pub_failed_ops,
+                        pub_succ_measured=pub_succ_measured,
+                        pub_final_seq=pub_final_seq,
+                    )
 
             if excl_reason is not None:
+                iter_status = f'FAILED: {excl_reason}'
                 print(f"Excluding Iteration {it}: {excl_reason}")
                 excluded_iterations.append((it, excl_reason))
                 continue
 
+            iter_status = 'VALID'
             valid_rows.append(row)
             pooled_cu_samples.extend(iter_cu_samples)
             pooled_fb_samples.extend(iter_fb_samples)
             pooled_e2e_cu_samples.extend(iter_e2e_cu_samples)
-            if kind == 'single':
-                append_raw_csv(single_lat_path, raw_out_paths['single'], it)
-            else:
-                if expect_cu:
-                    append_raw_csv(cu_lat_path, raw_out_paths['cuda'], it)
-                if expect_fb:
-                    append_raw_csv(fb_lat_path, raw_out_paths['fallback'], it)
 
+        except subprocess.TimeoutExpired:
+            reason = f"launch timed out after {iter_timeout:.0f}s (process group killed)"
+            iter_status = f'FAILED: {reason}'
+            print(f"Error during [{b_name}] iteration {it}: {reason}")
+            excluded_iterations.append((it, reason))
         except subprocess.CalledProcessError as err:
             reason = f"launch exited with status {err.returncode}"
+            iter_status = f'FAILED: {reason}'
             print(f"Error during [{b_name}] iteration {it}: {err}")
             excluded_iterations.append((it, reason))
         finally:
+            if kind == 'single':
+                append_raw_csv(single_lat_path, raw_out_paths['single'], it, iter_status)
+            else:
+                if expect_cu:
+                    append_raw_csv(cu_lat_path, raw_out_paths['cuda'], it, iter_status)
+                if expect_fb:
+                    append_raw_csv(fb_lat_path, raw_out_paths['fallback'], it, iter_status)
             for p in (tmp_path, single_lat_path, cu_lat_path, fb_lat_path):
                 if p and os.path.exists(p):
                     os.unlink(p)
@@ -493,6 +621,7 @@ def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag):
             'label': b_label,
             'ok': False,
             'csv_path': None,
+            'raw_csv_paths': [str(p) for p in raw_out_paths.values() if p.exists()],
             'valid_count': 0,
             'excluded': excluded_iterations,
             'cu_stats': None,
@@ -519,11 +648,12 @@ def run_benchmark_type(cfg, width, height, rate, max_msgs, iterations, rmw_tag):
         writer.writerow({k: avg_row.get(k, '') for k in full_header})
         writer.writerow({k: pooled_row.get(k, '') for k in full_header})
 
+    suite_ok = (len(valid_rows) == iterations and len(excluded_iterations) == 0)
     print(f"\n[{b_name}] Summary saved to: {out_path}")
     return {
         'name': b_name,
         'label': b_label,
-        'ok': True,
+        'ok': suite_ok,
         'csv_path': str(out_path),
         'raw_csv_paths': [str(p) for p in raw_out_paths.values()],
         'valid_count': len(valid_rows),
@@ -586,27 +716,31 @@ def main():
     for res in results:
         if not res['ok']:
             any_failed = True
-            print(f" [FAILED] {res['label']} | Excluded: {res['excluded']}")
+            print(f" [FAILED] [{res['valid_count']}/{args.iterations} runs] {res['label']} | Excluded: {res['excluded']}")
+            if res.get('csv_path'):
+                print(f"   CSV  : {res['csv_path']}")
+            if res.get('raw_csv_paths'):
+                print(f"   Raw  : {', '.join(res['raw_csv_paths'])}")
             continue
         parts = []
         if res['cu_stats'] is not None:
             s = res['cu_stats']
             parts.append(
                 f"CUDA Pub-to-GPU-Ready [Metric A](n={s['count']}): P50={s['p50']:.3f} P95={s['p95']:.3f} "
-                f"P99={s['p99']:.3f} Mean={s['mean']:.3f} Std={s['std']:.3f} Outliers={s['outliers']} ms"
+                f"P99={s['p99']:.3f} Mean={s['mean']:.3f} Std={s['std']:.3f} ms Outliers={s['outliers']}"
             )
         if res['fb_stats'] is not None:
             s = res['fb_stats']
             fb_label = "Host-Ready" if res.get('is_both') else "CPU-Staged Pub-to-GPU-Ready [Metric A]"
             parts.append(
                 f"{fb_label}(n={s['count']}): P50={s['p50']:.3f} P95={s['p95']:.3f} "
-                f"P99={s['p99']:.3f} Mean={s['mean']:.3f} Std={s['std']:.3f} Outliers={s['outliers']} ms"
+                f"P99={s['p99']:.3f} Mean={s['mean']:.3f} Std={s['std']:.3f} ms Outliers={s['outliers']}"
             )
         if res.get('e2e_cu_stats') is not None:
             s = res['e2e_cu_stats']
             parts.append(
                 f"End-to-End GPU-Ready [Metric B](n={s['count']}): P50={s['p50']:.3f} P95={s['p95']:.3f} "
-                f"P99={s['p99']:.3f} Mean={s['mean']:.3f} Std={s['std']:.3f} Outliers={s['outliers']} ms"
+                f"P99={s['p99']:.3f} Mean={s['mean']:.3f} Std={s['std']:.3f} ms Outliers={s['outliers']}"
             )
         print(f" [{res['valid_count']}/{args.iterations} runs] {res['label']}")
         if res['excluded']:

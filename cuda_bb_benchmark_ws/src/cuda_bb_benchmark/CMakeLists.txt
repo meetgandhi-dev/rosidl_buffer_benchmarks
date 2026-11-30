@@ -92,4 +92,12 @@ install(
   DESTINATION lib/${PROJECT_NAME}
 )
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_cuda_sequence_tracker test/test_cuda_sequence_tracker.cpp)
+  target_include_directories(test_cuda_sequence_tracker PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  )
+endif()
+
 ament_package()

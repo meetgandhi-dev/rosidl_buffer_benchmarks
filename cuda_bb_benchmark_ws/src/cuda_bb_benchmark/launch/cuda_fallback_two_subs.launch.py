@@ -129,6 +129,25 @@ def merge_and_print_csv_results(*args, **kwargs):
     cuda_loss_pct = cuda_data.get('frame_loss_pct', cuda_data.get('loss_pct', '0.0')) if cuda_data else 'N/A'
     fallback_loss_pct = fallback_data.get('frame_loss_pct', fallback_data.get('loss_pct', '0.0')) if fallback_data else 'N/A'
 
+    cuda_dups = cuda_data.get('duplicate_frames', '0') if cuda_data else 'N/A'
+    fallback_dups = fallback_data.get('duplicate_frames', '0') if fallback_data else 'N/A'
+
+    cuda_ooo = cuda_data.get('out_of_order_frames', '0') if cuda_data else 'N/A'
+    fallback_ooo = fallback_data.get('out_of_order_frames', '0') if fallback_data else 'N/A'
+
+    cuda_oor = cuda_data.get('out_of_range_frames', '0') if cuda_data else 'N/A'
+    fallback_oor = fallback_data.get('out_of_range_frames', '0') if fallback_data else 'N/A'
+
+    cuda_failed_gpu = cuda_data.get('failed_gpu_ops_count', '0') if cuda_data else 'N/A'
+    fallback_failed_gpu = fallback_data.get('failed_gpu_ops_count', '0') if fallback_data else 'N/A'
+
+    cuda_failed_verify = cuda_data.get('failed_content_verify_count', '0') if cuda_data else 'N/A'
+    fallback_failed_verify = fallback_data.get('failed_content_verify_count', '0') if fallback_data else 'N/A'
+
+    pub_failed_ops = pub_data.get('failed_pub_ops_count', src.get('pub_failed_ops_count', '0')) if pub_data else src.get('pub_failed_ops_count', '0')
+    pub_succ_measured = pub_data.get('successful_measured_pub', src.get('pub_successful_measured', total_published)) if pub_data else src.get('pub_successful_measured', total_published)
+    pub_final_seq = pub_data.get('final_measured_seq', src.get('pub_final_seq', 'N/A')) if pub_data else src.get('pub_final_seq', 'N/A')
+
     # Callback entry latencies
     cuda_cb_p50 = cuda_data.get('cb_p50_latency_ms', cuda_data.get('p50_latency_ms', '0.0')) if cuda_data else 'N/A'
     cuda_cb_p95 = cuda_data.get('cb_p95_latency_ms', cuda_data.get('p95_latency_ms', '0.0')) if cuda_data else 'N/A'
@@ -201,6 +220,12 @@ def merge_and_print_csv_results(*args, **kwargs):
         'cuda_received_frames', 'fallback_received_frames',
         'cuda_dropped_frames', 'fallback_dropped_frames',
         'cuda_loss_pct', 'fallback_loss_pct',
+        'cuda_duplicates', 'fallback_duplicates',
+        'cuda_out_of_order', 'fallback_out_of_order',
+        'cuda_out_of_range', 'fallback_out_of_range',
+        'cuda_failed_gpu_ops', 'fallback_failed_gpu_ops',
+        'cuda_failed_verify', 'fallback_failed_verify',
+        'pub_failed_ops_count', 'pub_successful_measured', 'pub_final_seq',
         'cuda_cb_p50_ms', 'cuda_cb_p95_ms', 'cuda_cb_p99_ms', 'cuda_cb_mean_ms', 'cuda_cb_min_ms', 'cuda_cb_max_ms', 'cuda_cb_std_ms', 'cuda_cb_outliers',
         'cuda_br_p50_ms', 'fallback_p50_ms',
         'cuda_br_p95_ms', 'fallback_p95_ms',
@@ -227,6 +252,12 @@ def merge_and_print_csv_results(*args, **kwargs):
         str(cuda_frames), str(fallback_frames),
         str(cuda_lost), str(fallback_lost),
         str(cuda_loss_pct), str(fallback_loss_pct),
+        str(cuda_dups), str(fallback_dups),
+        str(cuda_ooo), str(fallback_ooo),
+        str(cuda_oor), str(fallback_oor),
+        str(cuda_failed_gpu), str(fallback_failed_gpu),
+        str(cuda_failed_verify), str(fallback_failed_verify),
+        str(pub_failed_ops), str(pub_succ_measured), str(pub_final_seq),
         str(cuda_cb_p50), str(cuda_cb_p95), str(cuda_cb_p99), str(cuda_cb_mean), str(cuda_cb_min), str(cuda_cb_max), str(cuda_cb_std), str(cuda_cb_outliers),
         str(cuda_br_p50), str(fallback_p50),
         str(cuda_br_p95), str(fallback_p95),
@@ -513,34 +544,58 @@ def generate_launch_description():
         actions=[publisher_node]
     )
 
+    exited_subs = {}
+
+    def make_sub_exit_handler(role):
+        def _on_exit(event, context):
+            rc = getattr(event, 'returncode', 0)
+            exited_subs[role] = rc
+            sub_mode_val = context.launch_configurations.get('sub_mode', 'both').strip().lower()
+            required = set()
+            if sub_mode_val in ['both', 'cuda', 'cu', 'gpu', 'all']:
+                required.add('cuda')
+            if sub_mode_val in ['both', 'cpu', 'fallback', 'wire', 'all']:
+                required.add('fallback')
+            if rc != 0:
+                print(f'ERROR: {role} subscriber exited with non-zero code {rc}', file=sys.stderr)
+                return [EmitEvent(event=Shutdown(reason=f'{role} subscriber failed with exit code {rc}'))]
+            if required.issubset(exited_subs.keys()):
+                return [EmitEvent(event=Shutdown(reason='All active subscribers finished benchmark targets'))]
+            print(f'[{role}] subscriber exited (rc={rc}); waiting for remaining subscriber(s): {sorted(required - set(exited_subs.keys()))}')
+            return []
+        return _on_exit
+
     exit_cuda_handler = RegisterEventHandler(
         event_handler=OnProcessExit(
             target_action=cuda_subscriber_node,
-            on_exit=[
-                EmitEvent(event=Shutdown(reason='CUDA subscriber finished benchmark targets')),
-            ]
+            on_exit=make_sub_exit_handler('cuda'),
         ),
         condition=IfCondition(PythonExpression([
-            "'", LaunchConfiguration('sub_mode'), "'.strip().lower() in ['cuda', 'cu', 'gpu']"
+            "'", LaunchConfiguration('sub_mode'), "'.strip().lower() in ['both', 'cuda', 'cu', 'gpu', 'all']"
         ]))
     )
 
     exit_fallback_handler = RegisterEventHandler(
         event_handler=OnProcessExit(
             target_action=fallback_subscriber_node,
-            on_exit=[
-                EmitEvent(event=Shutdown(reason='Subscriber finished benchmark targets')),
-            ]
+            on_exit=make_sub_exit_handler('fallback'),
         ),
         condition=IfCondition(PythonExpression([
             "'", LaunchConfiguration('sub_mode'), "'.strip().lower() in ['both', 'cpu', 'fallback', 'wire', 'all']"
         ]))
     )
 
+    def on_launch_shutdown(context):
+        merge_and_print_csv_results(context)
+        failed = {r: code for r, code in exited_subs.items() if code != 0}
+        if failed:
+            print(f'ERROR: Parallel benchmark failed due to subscriber exit code(s): {failed}', file=sys.stderr)
+            raise RuntimeError(f'Subscriber non-zero exit: {failed}')
+
     shutdown_event_handler = RegisterEventHandler(
         event_handler=OnShutdown(
             on_shutdown=[
-                OpaqueFunction(function=merge_and_print_csv_results)
+                OpaqueFunction(function=on_launch_shutdown)
             ]
         )
     )
