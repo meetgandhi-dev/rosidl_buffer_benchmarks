@@ -38,7 +38,7 @@ class TestCudaRunBenchmarkValidation(unittest.TestCase):
                     'gpu_ready_latency_ms': f'{1.0 + (i % 5) * 0.1:.3f}',
                     'e2e_gpu_ready_latency_ms': f'{2.0 + (i % 5) * 0.1:.3f}',
                     'gpu_op_ok': '1',
-                    'content_valid': '1',
+                    'content_valid': 'PASS',
                 }
                 for i in range(300)
             ]
@@ -83,12 +83,13 @@ class TestCudaRunBenchmarkValidation(unittest.TestCase):
                     'host_ready_latency_ms': '0.600',
                     'e2e_host_ready_latency_ms': '0.600',
                     'gpu_op_ok': '1',
-                    'content_valid': '1',
+                    'content_valid': 'PASS',
                 }
                 for i in range(10)
             ]
             _write_raw_csv(raw_path, rows, 'host_ready_latency_ms', 'e2e_host_ready_latency_ms')
 
+            # Reject publisher failure
             err, _, _ = MOD.validate_iteration_subscriber(
                 'CPU fallback', 10, 10, 0.6, 0, 0, 0, 0, 0, 0,
                 str(raw_path), 'host_ready_latency_ms', None,
@@ -97,12 +98,25 @@ class TestCudaRunBenchmarkValidation(unittest.TestCase):
             self.assertIsNotNone(err)
             self.assertIn('publisher failure', err)
 
+            # Reject missing publisher telemetry (fail-closed)
             err, _, _ = MOD.validate_iteration_subscriber(
-                'CPU fallback', 10, 10, 0.6, 0, 0, 1, 0, 0, 0,
-                str(raw_path), 'host_ready_latency_ms',
+                'CPU fallback', 10, 10, 0.6, 0, 0, 0, 0, 0, 0,
+                str(raw_path), 'host_ready_latency_ms', None,
+                pub_failed_ops=None, pub_succ_measured=None, pub_final_seq=None,
             )
             self.assertIsNotNone(err)
-            self.assertIn('sequence error', err)
+            self.assertIn('missing publisher telemetry', err)
+
+            # Reject SKIPPED content verification
+            rows[0]['content_valid'] = 'SKIPPED'
+            _write_raw_csv(raw_path, rows, 'host_ready_latency_ms', 'e2e_host_ready_latency_ms')
+            err, _, _ = MOD.validate_iteration_subscriber(
+                'CPU fallback', 10, 10, 0.6, 0, 0, 0, 0, 0, 0,
+                str(raw_path), 'host_ready_latency_ms', None,
+                pub_failed_ops=0, pub_succ_measured=10, pub_final_seq=20,
+            )
+            self.assertIsNotNone(err)
+            self.assertIn('content_skipped=1', err)
 
             MOD.append_raw_csv(str(raw_path), str(retained), 1, f'FAILED: {err}')
             with open(retained, 'r', newline='') as f:

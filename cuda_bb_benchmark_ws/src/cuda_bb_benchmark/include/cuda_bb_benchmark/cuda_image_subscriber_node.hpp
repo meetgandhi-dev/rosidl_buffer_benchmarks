@@ -87,7 +87,7 @@ private:
   std::vector<double> raw_e2e_gpu_ready_ms_;       // Per-frame Metric B latency (-1.0 if GPU op failed)
   std::vector<double> raw_device_op_ms_;           // Per-frame device op time (-1.0 if GPU op failed)
   std::vector<std::size_t> raw_seqs_;              // Publisher sequence number per measured frame
-  std::vector<bool> raw_content_valid_;            // Content verification pass flag per measured frame
+  std::vector<std::string> raw_content_status_;    // Content verification status (PASS/FAIL/SKIPPED)
 
   // Reusable destination GPU buffer for CPU-backed transport (allocated once, never per frame)
   void * gpu_dest_buffer_{nullptr};

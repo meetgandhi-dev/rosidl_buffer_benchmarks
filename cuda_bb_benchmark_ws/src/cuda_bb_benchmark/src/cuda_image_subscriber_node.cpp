@@ -24,6 +24,7 @@
 #include <iomanip>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -532,7 +533,9 @@ void CudaImageSubscriberNode::image_callback(sensor_msgs::msg::Image::ConstShare
       // Callback-entry latency is recorded for every unique in-range measured frame
       callback_latencies_ms_.push_back(cb_latency_ms);
       raw_seqs_.push_back(seq);
-      raw_content_valid_.push_back(content_valid);
+      const std::string content_status =
+        !verify_content_ ? "SKIPPED" : (content_valid ? "PASS" : "FAIL");
+      raw_content_status_.push_back(content_status);
       if (backend_valid && gpu_op_ok) {
         buffer_ready_latencies_ms_.push_back(buf_ready_latency_ms);
         e2e_buffer_ready_latencies_ms_.push_back(e2e_buf_ready_latency_ms);
@@ -923,7 +926,8 @@ void CudaImageSubscriberNode::write_summary_report(
         const double br_ms = (i < raw_gpu_ready_ms_.size()) ? raw_gpu_ready_ms_[i] : -1.0;
         const double e2e_br_ms = (i < raw_e2e_gpu_ready_ms_.size()) ? raw_e2e_gpu_ready_ms_[i] : -1.0;
         const bool ok = (op_ms >= 0.0 && br_ms >= 0.0);
-        const bool c_ok = (i < raw_content_valid_.size()) ? raw_content_valid_[i] : true;
+        const std::string c_status = (i < raw_content_status_.size()) ?
+          raw_content_status_[i] : (verify_content_ ? "FAIL" : "SKIPPED");
         csv << (i + 1) << "," << frame_seq << "," << size_bytes << "," << backend << ","
             << std::fixed << std::setprecision(3) << callback_latencies_ms_[i] << ",";
         if (ok) {
@@ -933,7 +937,7 @@ void CudaImageSubscriberNode::write_summary_report(
         } else {
           csv << "N/A,N/A,N/A,0,";
         }
-        csv << (c_ok ? "1" : "0") << "\n";
+        csv << c_status << "\n";
       }
     }
   }

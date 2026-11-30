@@ -174,51 +174,87 @@ def calc_pooled_stats(samples):
     }
 
 
-def run_launch_with_timeout(cmd, timeout_s):
-    """Run ros2 launch in its own process group and kill the entire tree on timeout."""
+def run_launch_with_timeout(cmd, timeout_s, sigint_grace_s=5.0, sigterm_grace_s=3.0):
+    """Run ros2 launch in its own process group; escalate SIGINT -> SIGTERM -> SIGKILL on timeout."""
     proc = subprocess.Popen(cmd, start_new_session=True)
     try:
         rc = proc.wait(timeout=timeout_s)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.wait()
+        for sig, wait_s in (
+            (signal.SIGINT, sigint_grace_s),
+            (signal.SIGTERM, sigterm_grace_s),
+        ):
+            try:
+                os.killpg(proc.pid, sig)
+            except ProcessLookupError:
+                break
+            try:
+                proc.wait(timeout=wait_s)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
         raise
     if rc != 0:
         raise subprocess.CalledProcessError(rc, cmd)
 
 
 def load_raw_latency_csv(path, value_col, ok_col='gpu_op_ok'):
-    """Load raw per-frame latency CSV and return (total_rows, valid_samples, seqs, bad_gpu, bad_content)."""
+    """Fail-closed loader for raw per-frame CSV.
+
+    Returns (total_rows, valid_samples, seqs, bad_gpu, bad_content, skipped_content, bad_seq, col_err).
+    """
     if not path or not os.path.exists(path):
-        return None, [], [], 0, 0
+        return None, [], [], 0, 0, 0, 0, 'raw CSV file missing'
+    required_cols = {
+        'frame', 'seq', 'size_bytes', 'backend',
+        'callback_latency_ms', 'device_op_ms',
+        value_col, 'gpu_op_ok', 'content_valid',
+    }
     total_rows = 0
     valid_samples = []
     seqs = []
     bad_gpu = 0
     bad_content = 0
+    skipped_content = 0
+    bad_seq = 0
     try:
         with open(path, 'r', newline='') as f:
             reader = csv.DictReader(f)
+            if not reader.fieldnames or not required_cols.issubset(set(reader.fieldnames)):
+                missing = sorted(required_cols - set(reader.fieldnames or []))
+                return None, [], [], 0, 0, 0, 0, f'missing raw CSV column(s): {missing}'
             for row in reader:
                 total_rows += 1
                 seq_val = parse_int(row.get('seq'))
-                if seq_val is not None:
+                if seq_val is None or seq_val <= 0:
+                    bad_seq += 1
+                else:
                     seqs.append(seq_val)
-                if row.get('gpu_op_ok', '1').strip() != '1':
+
+                gpu_ok_str = (row.get('gpu_op_ok') or '').strip()
+                if gpu_ok_str != '1':
                     bad_gpu += 1
-                if row.get('content_valid', '1').strip() != '1':
+
+                c_str = (row.get('content_valid') or '').strip().upper()
+                if c_str == 'SKIPPED':
+                    skipped_content += 1
+                elif c_str != 'PASS':
                     bad_content += 1
-                if ok_col is not None and row.get(ok_col, '').strip() != '1':
+
+                if ok_col is not None and (row.get(ok_col) or '').strip() != '1':
                     continue
                 val = parse_float(row.get(value_col))
                 if val is not None:
                     valid_samples.append(val)
-    except Exception:
-        return None, [], [], 0, 0
-    return total_rows, valid_samples, seqs, bad_gpu, bad_content
+    except Exception as exc:
+        return None, [], [], 0, 0, 0, 0, f'error reading raw CSV: {exc}'
+    return total_rows, valid_samples, seqs, bad_gpu, bad_content, skipped_content, bad_seq, None
 
 
 def validate_iteration_subscriber(
@@ -226,35 +262,56 @@ def validate_iteration_subscriber(
     dropped, dups, ooo, oor, failed_gpu, failed_verify,
     raw_path, ready_col, e2e_col=None,
     pub_failed_ops=None, pub_succ_measured=None, pub_final_seq=None,
+    warmup_msgs=10,
 ):
-    """Strictly validate one subscriber's iteration results and publisher telemetry."""
-    total_raw, samples, seqs, bad_gpu, bad_content = load_raw_latency_csv(
+    """Fail-closed validation of one subscriber's iteration results and publisher telemetry."""
+    total_raw, samples, seqs, bad_gpu, bad_content, skipped_content, bad_seq, col_err = load_raw_latency_csv(
         raw_path, ready_col, 'gpu_op_ok')
+    if col_err is not None:
+        return f"{role_label} {col_err}", samples, []
+
     e2e_samples = []
     if e2e_col:
-        _, e2e_samples, _, _, _ = load_raw_latency_csv(raw_path, e2e_col, 'gpu_op_ok')
+        _, e2e_samples, _, _, _, _, _, e2e_err = load_raw_latency_csv(raw_path, e2e_col, 'gpu_op_ok')
+        if e2e_err is not None:
+            return f"{role_label} Metric B {e2e_err}", samples, e2e_samples
 
     if recv_frames is None or recv_frames != expected_msgs or mean_ms is None:
         return (
             f"{role_label} incomplete (received={recv_frames}, expected={expected_msgs})",
             samples, e2e_samples,
         )
-    if (dropped or 0) != 0 or (dups or 0) != 0 or (ooo or 0) != 0 or (oor or 0) != 0:
+    if any(v is None for v in (dropped, dups, ooo, oor)):
         return (
-            f"{role_label} sequence error (dropped={dropped}, dup={dups}, ooo={ooo}, oor={oor})",
+            f"{role_label} missing sequence counter(s) in summary CSV",
             samples, e2e_samples,
         )
-    if (failed_gpu or 0) != 0 or (failed_verify or 0) != 0 or bad_gpu != 0 or bad_content != 0:
+    if dropped != 0 or dups != 0 or ooo != 0 or oor != 0 or bad_seq != 0:
         return (
-            f"{role_label} validation failure (gpu={failed_gpu}/{bad_gpu}, content={failed_verify}/{bad_content})",
+            f"{role_label} sequence error (dropped={dropped}, dup={dups}, ooo={ooo}, oor={oor}, bad_seq={bad_seq})",
             samples, e2e_samples,
         )
-    if pub_failed_ops is not None and pub_failed_ops != 0:
+    if failed_gpu is None or failed_verify is None:
+        return (
+            f"{role_label} missing failure counter(s) in summary CSV",
+            samples, e2e_samples,
+        )
+    if failed_gpu != 0 or failed_verify != 0 or bad_gpu != 0 or bad_content != 0 or skipped_content != 0:
+        return (
+            f"{role_label} validation failure (gpu={failed_gpu}/{bad_gpu}, content_fail={failed_verify}/{bad_content}, content_skipped={skipped_content})",
+            samples, e2e_samples,
+        )
+    if pub_failed_ops is None or pub_succ_measured is None or pub_final_seq is None:
+        return (
+            f"{role_label} missing publisher telemetry in summary CSV",
+            samples, e2e_samples,
+        )
+    if pub_failed_ops != 0:
         return (
             f"{role_label} publisher failure (failed_pub_ops={pub_failed_ops})",
             samples, e2e_samples,
         )
-    if pub_succ_measured is not None and pub_succ_measured != expected_msgs:
+    if pub_succ_measured != expected_msgs:
         return (
             f"{role_label} publisher measured count mismatch ({pub_succ_measured} != {expected_msgs})",
             samples, e2e_samples,
@@ -269,14 +326,15 @@ def validate_iteration_subscriber(
             f"{role_label} Metric B sample count mismatch (e2e={len(e2e_samples)}, expected={expected_msgs})",
             samples, e2e_samples,
         )
-    if len(seqs) != expected_msgs or len(set(seqs)) != expected_msgs or (max(seqs) - min(seqs) + 1) != expected_msgs:
+    expected_seqs = list(range(warmup_msgs + 1, warmup_msgs + expected_msgs + 1))
+    if seqs != expected_seqs:
         return (
-            f"{role_label} raw sequence range invalid (unique={len(set(seqs))}, expected={expected_msgs})",
+            f"{role_label} raw sequence mismatch (count={len(seqs)}, expected={warmup_msgs + 1}..{warmup_msgs + expected_msgs})",
             samples, e2e_samples,
         )
-    if pub_final_seq is not None and pub_final_seq > 0 and max(seqs) != pub_final_seq:
+    if pub_final_seq != expected_seqs[-1]:
         return (
-            f"{role_label} final sequence mismatch (sub_max={max(seqs)}, pub_final={pub_final_seq})",
+            f"{role_label} final sequence mismatch (pub_final={pub_final_seq}, expected={expected_seqs[-1]})",
             samples, e2e_samples,
         )
     return None, samples, e2e_samples

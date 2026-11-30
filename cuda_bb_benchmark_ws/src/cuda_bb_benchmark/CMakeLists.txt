@@ -94,9 +94,13 @@ install(
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+  find_package(ament_cmake_pytest REQUIRED)
   ament_add_gtest(test_cuda_sequence_tracker test/test_cuda_sequence_tracker.cpp)
   target_include_directories(test_cuda_sequence_tracker PRIVATE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  )
+  ament_add_pytest_test(test_cuda_run_benchmark_validation
+    test/test_cuda_run_benchmark_validation.py
   )
 endif()
 
